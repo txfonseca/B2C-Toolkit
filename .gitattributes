@@ -1,0 +1,5 @@
+# Normalize line endings; keep CRLF for PowerShell on Windows.
+* text=auto
+*.ps1 text eol=crlf
+*.xml text eol=crlf
+*.md  text eol=lf

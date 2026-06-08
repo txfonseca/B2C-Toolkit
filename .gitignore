@@ -1,0 +1,13 @@
+# Debug / runtime artifacts
+*.log
+b2c-gui-debug.log
+
+# Local working copies of downloaded starter packs
+b2c-starterpack-*/
+
+# OS / editor cruft
+Thumbs.db
+.DS_Store
+*.swp
+.vs/
+.vscode/
