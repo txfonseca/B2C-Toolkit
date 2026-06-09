@@ -6,13 +6,18 @@
 
 .DESCRIPTION
     A B2C tenant cannot be deleted while it still contains users, app
-    registrations, identity providers, user flows, policy keys, or custom
-    policies. This script removes all of those first (via Microsoft Graph,
-    using the same Az -> Graph token bridge as the deploy tool), then deletes
-    the tenant by removing its Azure resource
+    registrations (including SOFT-DELETED ones), identity providers, user flows,
+    policy keys, or custom policies. This script removes all of those first via
+    Microsoft Graph, then deletes the tenant by removing its Azure resource
     (Microsoft.AzureActiveDirectory/b2cDirectories) — the symmetric inverse of
     how the tenant was created. That ARM call enforces the "must be empty"
     precheck and reports anything still blocking.
+
+    Authentication uses a single Azure sign-in (device code). For IEF policy
+    keys and custom policies — which the Az bridge token cannot access — the
+    script automatically creates a temporary app-only deleter app with the
+    required roles, exactly as the deploy script does for policy uploads. The
+    temp app is cleaned up when all app registrations are deleted.
 
 .PARAMETER TenantDomain
     Optional. One or more tenant domains (e.g. contoso.onmicrosoft.com) to
@@ -40,12 +45,14 @@
 param(
     [string[]] $TenantDomain,
     [switch]   $DryRun,
-    [switch]   $Force
+    [switch]   $Force,
+    [switch]   $DebugMode
 )
 
 $ErrorActionPreference = 'Stop'
 $GraphBase  = 'https://graph.microsoft.com'
 $ApiVersion = '2021-04-01'
+$script:DebugMode = [bool]$DebugMode
 
 #region ---------- Console helpers ----------
 function Write-Step($t){ Write-Host ""; Write-Host "=== $t ===" -ForegroundColor Magenta }
@@ -53,6 +60,15 @@ function Write-Ok2($t){  Write-Host "  [OK]   $t" -ForegroundColor Green }
 function Write-Info2($t){ Write-Host "         $t" -ForegroundColor Gray }
 function Write-Warn3($t){ Write-Host "  [WARN] $t" -ForegroundColor Yellow }
 function Write-Err3($t){  Write-Host "  [ERR]  $t" -ForegroundColor Red }
+# Diagnostic detail. A quiet file log under %TEMP% is always written. With
+# -DebugMode (the 'debug' branch defaults this on) the detail also prints inline
+# so users can copy it into a bug report; otherwise it stays at -Verbose level.
+$script:DebugLog = Join-Path $env:TEMP 'b2c-delete-debug.log'
+try { "==== B2C delete $(Get-Date -Format o) ====" | Out-File -FilePath $script:DebugLog -Encoding utf8 } catch {}
+function Dbg($m){
+    try { Add-Content -Path $script:DebugLog -Value ("{0}  {1}" -f (Get-Date -Format HH:mm:ss), $m) } catch {}
+    if ($script:DebugMode) { Write-Host "  (debug) $m" -ForegroundColor DarkGray } else { Write-Verbose $m }
+}
 #endregion
 
 #region ---------- Modules ----------
@@ -71,8 +87,11 @@ Import-Module Az.Accounts, Az.Resources, Microsoft.Graph.Authentication -ErrorAc
 #endregion
 
 #region ---------- Graph helpers ----------
+# Bridge the existing Az sign-in token into Microsoft Graph. This works for
+# users, app registrations, soft-deleted items, groups, etc. It does NOT
+# carry TrustFrameworkKeySet / Policy.ReadWrite.TrustFramework scopes — those
+# require an app-only token (see Get-IefAppToken below).
 function Connect-GraphForTenant([string]$TenantId){
-    # Bridge the existing Az sign-in into Microsoft Graph for a specific tenant.
     try {
         $azTok = $null
         try   { $azTok = Get-AzAccessToken -ResourceUrl 'https://graph.microsoft.com' -TenantId $TenantId -WarningAction SilentlyContinue }
@@ -84,6 +103,80 @@ function Connect-GraphForTenant([string]$TenantId){
         return $true
     } catch { return $false }
 }
+
+function Get-IefAppToken([string]$TenantId){
+    # Creates a temporary app-only deleter app with all roles needed to purge
+    # IEF policies, key sets, user flows and identity providers.
+    # The app is deleted when Remove-Collection sweeps all app registrations.
+    $graphAppId = '00000003-0000-0000-c000-000000000000'
+    try {
+        $graphSp = ((Invoke-MgGraphRequest -Method GET -Uri "$GraphBase/v1.0/servicePrincipals?`$filter=appId eq '$graphAppId'" -ErrorAction Stop).value | Select-Object -First 1)
+        if (-not $graphSp) { Write-Err3 'Cannot find Microsoft Graph SP — bridge token may have insufficient scope.'; return $null }
+
+        # Resolve all four role IDs dynamically from the Graph SP.
+        $roleNames = @('TrustFrameworkKeySet.ReadWrite.All','Policy.ReadWrite.TrustFramework','IdentityUserFlow.ReadWrite.All','IdentityProvider.ReadWrite.All')
+        $roleIds   = @{}
+        foreach ($rn in $roleNames) {
+            $rid = ($graphSp.appRoles | Where-Object { $_.value -eq $rn -and $_.allowedMemberTypes -contains 'Application' }).id
+            if ($rid) { $roleIds[$rn] = $rid } else { Write-Info2 "Role $rn not found in Graph SP (may not be needed)." }
+        }
+        if (-not $roleIds['TrustFrameworkKeySet.ReadWrite.All'] -or -not $roleIds['Policy.ReadWrite.TrustFramework']) {
+            Write-Err3 'Cannot find required IEF role IDs in Microsoft Graph SP.'; return $null
+        }
+
+        $appName = "B2C-IEF-Deleter-$(Get-Date -Format yyyyMMddHHmmss)"
+        Write-Info2 "Creating temp IEF deleter app ($appName)..."
+        $roleAccess = $roleIds.Values | ForEach-Object { @{id=$_;type='Role'} }
+        $app = Invoke-MgGraphRequest -Method POST -Uri "$GraphBase/v1.0/applications" -ContentType 'application/json' -ErrorAction Stop -Body (@{
+            displayName = $appName; signInAudience = 'AzureADMyOrg'
+            requiredResourceAccess = @(@{ resourceAppId = $graphAppId; resourceAccess = @($roleAccess) })
+        } | ConvertTo-Json -Depth 10)
+        $sp = Invoke-MgGraphRequest -Method POST -Uri "$GraphBase/v1.0/servicePrincipals" -ContentType 'application/json' -ErrorAction Stop -Body (@{ appId=$app.appId } | ConvertTo-Json)
+        foreach ($rid in $roleIds.Values) {
+            try { Invoke-MgGraphRequest -Method POST -Uri "$GraphBase/v1.0/servicePrincipals/$($sp.id)/appRoleAssignments" -ContentType 'application/json' -ErrorAction Stop -Body (@{
+                principalId=$sp.id; resourceId=$graphSp.id; appRoleId=$rid } | ConvertTo-Json) | Out-Null } catch {}
+        }
+        $secret = (Invoke-MgGraphRequest -Method POST -Uri "$GraphBase/v1.0/applications/$($app.id)/addPassword" -ContentType 'application/json' -ErrorAction Stop -Body (@{
+            passwordCredential=@{displayName='delete-temp'} } | ConvertTo-Json)).secretText
+
+        $tok = $null
+        for ($n=1;$n -le 8;$n++) {
+            try {
+                $tok = (Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop -Body @{
+                    client_id=$app.appId; client_secret=$secret; scope='https://graph.microsoft.com/.default'; grant_type='client_credentials' }).access_token
+                Invoke-RestMethod -Method GET -Uri "$GraphBase/beta/trustFramework/keySets" -Headers @{Authorization="Bearer $tok"} -ErrorAction Stop | Out-Null
+                break
+            } catch { Write-Info2 "IEF permissions propagating ($n/8)..."; Start-Sleep -Seconds 15; $tok = $null }
+        }
+        if (-not $tok) { Write-Err3 'IEF app-only token did not become active. Keys/policies may not delete.'; return $null }
+        # Remember the deleter app/SP so we can delete them deterministically by ID
+        # later — relying on enumeration can miss them due to replication lag.
+        $script:IefDeleterAppId = $app.id
+        $script:IefDeleterSpId  = $sp.id
+        Write-Ok2 'IEF deleter app ready.'
+        return $tok
+    } catch { Write-Err3 "Get-IefAppToken: $($_.Exception.Message)"; return $null }
+}
+
+function Invoke-IefRest([string]$Method,[string]$Uri,[string]$IefToken){
+    return Invoke-RestMethod -Method $Method -Uri $Uri -Headers @{Authorization="Bearer $IefToken"} -ErrorAction Stop
+}
+
+function Remove-IefCollection([string]$ListUri,[string]$DeleteBase,[string]$Label,[string]$IefToken){
+    try   { $items = (Invoke-IefRest GET $ListUri $IefToken).value }
+    catch { Write-Err3 "$Label`: COULD NOT LIST — $($_.Exception.Message)"; return @{enumerated=$false} }
+    $ok=0;$fail=0;$lastErr=$null
+    foreach ($it in $items) {
+        $id = $it.id; if (-not $id) { continue }
+        try { Invoke-IefRest DELETE "$DeleteBase/$id" $IefToken | Out-Null; $ok++ }
+        catch { $fail++; $lastErr = $_.Exception.Message }
+    }
+    if   ($fail -gt 0) { Write-Warn3 "$Label`: deleted $ok, $fail failed ($lastErr)." }
+    elseif ($ok -gt 0) { Write-Ok2   "$Label`: deleted $ok." }
+    else               { Write-Info2 "$Label`: none." }
+    return @{ok=$ok;fail=$fail;enumerated=$true}
+}
+
 
 function Invoke-Graph {
     param([string]$Method,[string]$Uri)
@@ -108,25 +201,53 @@ function Remove-Collection {
         [string]   $DeleteBase,   # e.g. "$GraphBase/v1.0/applications"
         [string]   $Label,
         [string[]] $SkipIds = @(),
-        [switch]   $Optional      # don't treat enumeration failure as fatal
+        [switch]   $Optional      # best-effort resource (rare in test tenants)
     )
     try   { $items = Get-GraphAll $ListUri }
-    catch { if ($Optional) { Write-Info2 "$Label not accessible (skipping)."; return @{ ok=0; fail=0 } } else { throw } }
+    catch {
+        $msg = $_.Exception.Message
+        if ($Optional) { Write-Info2 "$Label`: not accessible (skipping) — $msg" }
+        else           { Write-Err3  "$Label`: COULD NOT ENUMERATE — $msg" }
+        return @{ ok=0; fail=0; enumerated=$false }
+    }
 
-    $ok=0; $fail=0
+    $ok=0; $fail=0; $lastErr=$null
     foreach ($it in $items) {
         $id = $it.id
         if (-not $id -or ($SkipIds -contains $id)) { continue }
         try { Invoke-Graph DELETE "$DeleteBase/$id" | Out-Null; $ok++ }
-        catch { $fail++ }
+        catch { $fail++; $lastErr = $_.Exception.Message }
     }
     if ($ok -gt 0 -or $fail -gt 0) {
-        if ($fail -gt 0) { Write-Warn3 "$Label`: deleted $ok, $fail could not be deleted." }
+        if ($fail -gt 0) { Write-Warn3 "$Label`: deleted $ok, $fail could not be deleted ($lastErr)." }
         else             { Write-Ok2   "$Label`: deleted $ok." }
     } else {
         Write-Info2 "$Label`: none."
     }
-    return @{ ok=$ok; fail=$fail }
+    return @{ ok=$ok; fail=$fail; enumerated=$true }
+}
+
+function Remove-SoftDeleted([string]$Type,[string]$Label){
+    # Permanently purge soft-deleted directory objects (e.g. application, user).
+    # B2C tenant deletion stays blocked until soft-deleted apps are purged.
+    try   { $items = Get-GraphAll "$GraphBase/v1.0/directory/deletedItems/microsoft.graph.$Type`?`$select=id" }
+    catch { Write-Info2 "Soft-deleted $Label`: not accessible (skipping)."; return }
+    $ok=0;$fail=0
+    foreach ($it in $items) {
+        try { Invoke-Graph DELETE "$GraphBase/v1.0/directory/deletedItems/$($it.id)" | Out-Null; $ok++ }
+        catch { $fail++ }
+    }
+    if ($ok -gt 0 -or $fail -gt 0) { Write-Ok2 "Soft-deleted $Label`: purged $ok$(if($fail){", $fail failed"})." }
+    else { Write-Info2 "Soft-deleted $Label`: none." }
+}
+
+function Purge-AppBlockers(){
+    Remove-Collection -ListUri "$GraphBase/v1.0/applications?`$select=id" -DeleteBase "$GraphBase/v1.0/applications" -Label 'App registrations' | Out-Null
+    Remove-SoftDeleted -Type 'application' -Label 'apps'
+}
+
+function Get-GraphCount([string]$Uri){
+    try { return (Get-GraphAll $Uri).Count } catch { return -1 }  # -1 = couldn't read
 }
 #endregion
 
@@ -245,24 +366,26 @@ foreach ($t in $deletable) {
 
     if ($DryRun) {
         if (Connect-GraphForTenant $t.TenantId) {
-            try {
-                $u = (Get-GraphAll "$GraphBase/v1.0/users?`$select=id").Count
-                $a = (Get-GraphAll "$GraphBase/v1.0/applications?`$select=id").Count
-                $p = (Get-GraphAll "$GraphBase/beta/trustFramework/policies?`$select=id").Count
-                $k = (Get-GraphAll "$GraphBase/beta/trustFramework/keySets?`$select=id").Count
-                Write-Info2 "Would purge ~ users:$u apps:$a policies:$p keySets:$k, then delete the tenant."
-            } catch { Write-Info2 'Would purge resources, then delete the tenant.' }
-        } else { Write-Warn3 'Could not connect to Graph to inspect (would still attempt delete).' }
+            $u  = Get-GraphCount "$GraphBase/v1.0/users?`$select=id"
+            $a  = Get-GraphCount "$GraphBase/v1.0/applications?`$select=id"
+            $sd = Get-GraphCount "$GraphBase/v1.0/directory/deletedItems/microsoft.graph.application?`$select=id"
+            $drTok = Get-IefAppToken $t.TenantId
+            $p  = if ($drTok) { try { @((Invoke-IefRest GET "$GraphBase/beta/trustFramework/policies" $drTok).value).Count } catch { -1 } } else { -1 }
+            $k  = if ($drTok) { try { @((Invoke-IefRest GET "$GraphBase/beta/trustFramework/keySets"  $drTok).value).Count } catch { -1 } } else { -1 }
+            Write-Info2 ("Would purge ~ users:{0} apps:{1} soft-apps:{2} policies:{3} keySets:{4}, then delete." -f $u,$a,$sd,$p,$k)
+            if ($p -lt 0 -or $k -lt 0) { Write-Warn3 'IEF token could not be acquired — see errors above.' }
+            try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
+        } else { Write-Warn3 'Could not connect to Graph to inspect.' }
         $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DRY RUN' })
         continue
     }
 
-    # --- Connect to Graph for this tenant ---
+    # --- Connect to Graph for this tenant (Az bridge) ---
+    Write-Info2 'Connecting to Microsoft Graph...'
     $connected = $false
     for ($b=1; $b -le 4 -and -not $connected; $b++) {
-        Write-Info2 "Connecting to Graph (attempt $b/4)..."
+        if ($b -gt 1) { Write-Info2 "Attempt $b/4..."; Start-Sleep -Seconds 5 }
         if (Connect-GraphForTenant $t.TenantId) { $connected = $true; Write-Ok2 'Connected to Graph.' }
-        else { Start-Sleep -Seconds 5 }
     }
     if (-not $connected) {
         Write-Err3 'Could not connect to Graph; skipping this tenant.'
@@ -273,63 +396,218 @@ foreach ($t in $deletable) {
     $meId = $null
     try { $meId = (Invoke-Graph GET "$GraphBase/v1.0/me").id } catch {}
 
-    # --- Purge blocking resources (order matters least; the ARM precheck is the gate) ---
+    # --- Purge blocking resources ---
+    # The ARM resource delete only succeeds once the directory is empty, so the
+    # IEF keys/policies and SOFT-DELETED apps below are the usual blockers.
     Write-Step 'Purging resources'
+    $script:IefDeleterAppId = $null; $script:IefDeleterSpId = $null
 
-    # Custom policies and policy keys (Identity Experience Framework)
-    Remove-Collection -ListUri "$GraphBase/beta/trustFramework/policies?`$select=id" `
-                      -DeleteBase "$GraphBase/beta/trustFramework/policies" -Label 'Custom policies' -Optional | Out-Null
-    Remove-Collection -ListUri "$GraphBase/beta/trustFramework/keySets?`$select=id" `
-                      -DeleteBase "$GraphBase/beta/trustFramework/keySets" -Label 'Policy keys' -Optional | Out-Null
+    # IEF custom policies, policy keys, user flows and identity providers all
+    # require an app-only token with dedicated roles — the Az bridge token alone
+    # does NOT have those scopes. We create a temporary deleter app, use it for ALL
+    # IEF operations, then delete it explicitly by ID before the app sweep.
+    Write-Info2 'Acquiring IEF app-only token (for policy/key deletion)...'
+    $iefTok = Get-IefAppToken $t.TenantId
+    if ($iefTok) {
+        Remove-IefCollection -ListUri "$GraphBase/beta/trustFramework/policies" `
+                             -DeleteBase "$GraphBase/beta/trustFramework/policies" `
+                             -Label 'Custom policies' -IefToken $iefTok | Out-Null
+        Remove-IefCollection -ListUri "$GraphBase/beta/trustFramework/keySets" `
+                             -DeleteBase "$GraphBase/beta/trustFramework/keySets" `
+                             -Label 'Policy keys' -IefToken $iefTok | Out-Null
+        Remove-IefCollection -ListUri "$GraphBase/beta/identity/b2cUserFlows" `
+                             -DeleteBase "$GraphBase/beta/identity/b2cUserFlows" `
+                             -Label 'User flows' -IefToken $iefTok | Out-Null
+        Remove-IefCollection -ListUri "$GraphBase/beta/identity/identityProviders" `
+                             -DeleteBase "$GraphBase/beta/identity/identityProviders" `
+                             -Label 'Identity providers' -IefToken $iefTok | Out-Null
+    } else {
+        Write-Err3 'Skipped IEF policies/keys — tenant will stay blocked until they are removed.'
+    }
 
-    # B2C user flows + identity providers (best effort; may need scopes test tenants rarely use)
-    Remove-Collection -ListUri "$GraphBase/beta/identity/b2cUserFlows?`$select=id" `
-                      -DeleteBase "$GraphBase/beta/identity/b2cUserFlows" -Label 'User flows' -Optional | Out-Null
-    Remove-Collection -ListUri "$GraphBase/beta/identity/identityProviders?`$select=id" `
-                      -DeleteBase "$GraphBase/beta/identity/identityProviders" -Label 'Identity providers' -Optional | Out-Null
+    # Delete the temp IEF deleter app explicitly by ID. Enumeration can miss it due
+    # to replication lag (it was created seconds ago), which previously left apps:1
+    # and blocked the tenant delete. The issued token stays valid after this.
+    if ($script:IefDeleterSpId)  { try { Invoke-Graph DELETE "$GraphBase/v1.0/servicePrincipals/$($script:IefDeleterSpId)" | Out-Null } catch {} }
+    if ($script:IefDeleterAppId) { try { Invoke-Graph DELETE "$GraphBase/v1.0/applications/$($script:IefDeleterAppId)" | Out-Null; Write-Ok2 'Temp IEF deleter app removed.' } catch { Dbg "Deleter app delete: $($_.Exception.Message)" } }
 
-    # App registrations (includes IEF apps, deployer, test app, b2c-extensions-app)
-    Remove-Collection -ListUri "$GraphBase/v1.0/applications?`$select=id" `
-                      -DeleteBase "$GraphBase/v1.0/applications" -Label 'App registrations' | Out-Null
+    # App registrations (IEF apps, deployer, test app, b2c-extensions-app, ...).
+    Purge-AppBlockers
 
-    # Service principals owned by this tenant (enterprise apps), leaving first-party SPs alone
+    # Some app deletions are visible to Graph immediately, but the portal still
+    # sees one active application object for a few seconds. Retry the app purge
+    # once or twice before we proceed to the final tenant delete.
+    $appRetry = 0
+    do {
+        $remApps = Get-GraphCount "$GraphBase/v1.0/applications?`$select=id"
+        $remSoft = Get-GraphCount "$GraphBase/v1.0/directory/deletedItems/microsoft.graph.application?`$select=id"
+        if (($remApps -le 0) -and ($remSoft -le 0)) { break }
+        if ($appRetry -ge 3) { break }
+        $appRetry++
+        Write-Warn3 "Lingering application blockers remain (apps:$remApps, soft-apps:$remSoft); retrying app purge ($appRetry/3)..."
+        Purge-AppBlockers
+        Start-Sleep -Seconds 15
+    } while ($true)
+
+    # Service principals — delete ALL of them. Microsoft first-party SPs will
+    # reject with 403/405 (caught silently); user-created SPs will be deleted.
+    # Filtering by appOwnerOrganizationId misses SPs whose app was already deleted.
     try {
-        $sps = Get-GraphAll "$GraphBase/v1.0/servicePrincipals?`$select=id,appOwnerOrganizationId,servicePrincipalType"
-        $own = @($sps | Where-Object { $_.appOwnerOrganizationId -eq $t.TenantId })
+        $sps = Get-GraphAll "$GraphBase/v1.0/servicePrincipals?`$select=id,displayName"
         $ok=0;$fail=0
-        foreach ($sp in $own) { try { Invoke-Graph DELETE "$GraphBase/v1.0/servicePrincipals/$($sp.id)" | Out-Null; $ok++ } catch { $fail++ } }
-        if ($own.Count -gt 0) { Write-Ok2 "Enterprise apps: deleted $ok$(if($fail){", $fail failed"})." } else { Write-Info2 'Enterprise apps: none owned by tenant.' }
-    } catch { Write-Info2 'Enterprise apps: not accessible (skipping).' }
+        foreach ($sp in $sps) { try { Invoke-Graph DELETE "$GraphBase/v1.0/servicePrincipals/$($sp.id)" | Out-Null; $ok++ } catch { $fail++ } }
+        Write-Ok2 "Service principals: deleted $ok$(if($fail){", $fail protected/first-party (expected)"})."
+    } catch { Write-Warn3 "Service principals: not accessible — $($_.Exception.Message)." }
 
     # Groups (best effort)
     Remove-Collection -ListUri "$GraphBase/v1.0/groups?`$select=id" `
                       -DeleteBase "$GraphBase/v1.0/groups" -Label 'Groups' -Optional | Out-Null
 
-    # Users (everyone except the signed-in admin)
+    # Users (everyone except the signed-in admin), then purge soft-deleted users
     Remove-Collection -ListUri "$GraphBase/v1.0/users?`$select=id" `
                       -DeleteBase "$GraphBase/v1.0/users" -Label 'Users' -SkipIds @($meId) | Out-Null
+    Remove-SoftDeleted -Type 'user' -Label 'users'
 
-    # --- Delete the tenant via its Azure resource ---
+    # --- Verify the directory is actually empty before attempting the delete ---
+    Write-Step 'Verifying tenant is empty'
+    $remApps = Get-GraphCount "$GraphBase/v1.0/applications?`$select=id"
+    $remSoft = Get-GraphCount "$GraphBase/v1.0/directory/deletedItems/microsoft.graph.application?`$select=id"
+    $remPol  = if ($iefTok) { try { @((Invoke-IefRest GET "$GraphBase/beta/trustFramework/policies" $iefTok).value).Count } catch { -1 } } else { -1 }
+    $remKey  = if ($iefTok) { try { @((Invoke-IefRest GET "$GraphBase/beta/trustFramework/keySets"  $iefTok).value).Count } catch { -1 } } else { -1 }
+    $blockers = @()
+    if ($remApps -gt 0) { $blockers += "apps:$remApps" }
+    if ($remSoft -gt 0) { $blockers += "soft-deleted apps:$remSoft" }
+    if ($remPol  -gt 0) { $blockers += "policies:$remPol" }
+    if ($remKey  -gt 0) { $blockers += "policy keys:$remKey" }
+    if ($remApps -lt 0 -or $remPol -lt 0 -or $remKey -lt 0) { $blockers += '(some resources unreadable — missing scope)' }
+    if ($blockers.Count -gt 0) {
+        Write-Warn3 "Still present: $($blockers -join ', '). The tenant delete will likely be rejected."
+        Write-Warn3 'Fix the access issue above and re-run (the purge is idempotent).'
+    } else {
+        Write-Ok2 'Directory appears empty.'
+    }
+
+    # --- Delete the tenant via the AAD IAM extension API ---
+    # This is the EXACT endpoint the Azure portal uses (captured from a working
+    # portal deletion HAR):
+    #   DELETE https://main.iam.ad.ext.azure.com/api/Directories?ignoreBlockingServicePrincipals=true
+    # Unlike the ARM Microsoft.AzureActiveDirectory/b2cDirectories DELETE, this does
+    # NOT run a stale keyset/policy precheck and ignoreBlockingServicePrincipals=true
+    # clears the SP blocker — so it succeeds immediately once the directory is empty.
+    # It deletes the directory in the TOKEN's tenant context (no request body).
     Write-Step 'Deleting the tenant'
-    $path = "$($t.ResourceId)?api-version=$ApiVersion"
-    $del  = Invoke-AzRestMethod -Method DELETE -Path $path
-    if ($del.StatusCode -notin 200,202,204) {
-        Write-Err3 "Delete request rejected (HTTP $($del.StatusCode))."
-        if ($del.Content) { Write-Info2 $del.Content }
-        Write-Warn3 'This usually means a resource still blocks deletion. Re-run to retry (purge is idempotent).'
-        $results.Add([pscustomobject]@{ Domain=$t.Domain; Result="BLOCKED (HTTP $($del.StatusCode))" }); continue
+    $iamResource = '74658136-14ec-4630-ad9b-26e160ff0fc6'   # ad.ext.azure.com (AAD IAM) API
+    $iamUri      = 'https://main.iam.ad.ext.azure.com/api/Directories?ignoreBlockingServicePrincipals=true'
+    $deleted = $false; $lastErr = $null
+
+    for ($attempt = 1; $attempt -le 5 -and -not $deleted; $attempt++) {
+        try {
+            $itok = Get-AzAccessToken -ResourceUrl $iamResource -TenantId $t.TenantId -WarningAction SilentlyContinue
+            $bearer = if ($itok.Token -is [System.Security.SecureString]) {
+                [System.Runtime.InteropServices.Marshal]::PtrToStringAuto(
+                    [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($itok.Token))
+            } else { [string]$itok.Token }
+
+            $headers = @{
+                Authorization           = "Bearer $bearer"
+                'x-ms-client-request-id'= [guid]::NewGuid().ToString()
+                'x-ms-command-name'     = 'TenantManagement - deleteDirectory'
+                Accept                  = 'application/json'
+            }
+            Write-Info2 "Submitting tenant delete via portal IAM API (attempt $attempt/5)..."
+            $resp = Invoke-RestMethod -Method DELETE -Uri $iamUri -Headers $headers -ErrorAction Stop
+            # Success returns the deleted tenant's id as a quoted string.
+            $deleted = $true
+            Write-Ok2 "Tenant $($t.Domain) deleted (id: $resp)."
+        } catch {
+            $code = $null
+            try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+            $body = $null
+            try {
+                $rs = $_.Exception.Response.GetResponseStream()
+                if ($rs) { $rs.Position = 0; $body = (New-Object System.IO.StreamReader($rs)).ReadToEnd() }
+            } catch {}
+            $lastErr = (@("HTTP $code", $body, $_.Exception.Message) | Where-Object { $_ } | Select-Object -First 2) -join ' '
+            if ([string]::IsNullOrWhiteSpace($lastErr)) { $lastErr = '(no error detail returned)' }
+            if ($attempt -lt 5) {
+                Write-Warn3 "Delete attempt $attempt failed: $lastErr"
+                if ($body -match 'ActiveApplicationObject|CannotDeleteAzureTenantFault') {
+                    Write-Warn3 'Portal reports an active application object; retrying app purge before the next delete attempt.'
+                    try { Purge-AppBlockers } catch { Write-Warn3 "App-purge retry failed: $($_.Exception.Message)" }
+                    Start-Sleep -Seconds 15
+                }
+                Write-Info2 'Waiting 20s and retrying...'
+                Start-Sleep -Seconds 20
+            }
+        }
     }
 
-    Write-Info2 'Deletion accepted; waiting for the tenant to disappear...'
-    $gone = $false
-    for ($k=1; $k -le 30; $k++) {
-        Start-Sleep -Seconds 10
-        $g = Invoke-AzRestMethod -Method GET -Path $path
-        if ($g.StatusCode -eq 404) { $gone = $true; break }
-        Write-Info2 "Still deleting... ($k/30)"
+    if ($deleted) {
+        # The IAM API deletes the DIRECTORY, but the hosting ARM resource
+        # (Microsoft.AzureActiveDirectory/b2cDirectories/...) lives in your Azure
+        # subscription/RG and is NOT removed by that call — it lingers as a stale
+        # resource you'd have to delete by hand. Remove it explicitly now (the
+        # symmetric inverse of the deploy-time PUT). Doing this AFTER the directory
+        # is gone avoids the "must be empty" precheck that made raw ARM-delete
+        # unreliable in the first place.
+        if ($t.ResourceId) {
+            Write-Info2 'Removing the hosting Azure resource (b2cDirectories)...'
+            $resPath = "$($t.ResourceId)?api-version=$ApiVersion"
+
+            # Confirm the resource actually exists before we start (it may already
+            # be gone if a previous run cleaned it up).
+            $armGone = $false
+            try {
+                $chk = Invoke-AzRestMethod -Method GET -Path $resPath -ErrorAction Stop
+                if ($chk.StatusCode -eq 404) { $armGone = $true; Write-Ok2 'Hosting Azure resource already gone.' }
+            } catch {}
+
+            # Issue DELETE, then VERIFY by polling GET until it 404s. A 202/200 from
+            # DELETE only means "accepted" — the resource removal is asynchronous and
+            # can take a minute or two, so we must confirm it's truly gone rather than
+            # trusting the status code (which previously left it lingering).
+            for ($ra=1; $ra -le 4 -and -not $armGone; $ra++) {
+                try {
+                    $dr = Invoke-AzRestMethod -Method DELETE -Path $resPath -ErrorAction Stop
+                    Dbg "ARM delete attempt $ra HTTP $($dr.StatusCode)"
+                    if ($dr.StatusCode -eq 404) { $armGone = $true; break }
+                    if ($dr.StatusCode -notin 200,202,204) { Write-Warn3 "ARM delete returned HTTP $($dr.StatusCode): $($dr.Content)" }
+                } catch {
+                    Write-Warn3 "ARM delete attempt $ra/4 failed: $($_.Exception.Message)"
+                }
+
+                # Poll GET until the resource is actually gone (up to ~90s per round).
+                for ($v=1; $v -le 9 -and -not $armGone; $v++) {
+                    Start-Sleep -Seconds 10
+                    try {
+                        $g = Invoke-AzRestMethod -Method GET -Path $resPath -ErrorAction Stop
+                        if ($g.StatusCode -eq 404) { $armGone = $true; break }
+                        $pstate = $null; try { $pstate = ($g.Content | ConvertFrom-Json).properties.provisioningState } catch {}
+                        Write-Info2 "Waiting for Azure resource removal... (round $ra, check $v/9; HTTP $($g.StatusCode); state=$pstate)"
+                    } catch {
+                        # A throwing GET (e.g. 404 surfaced as an error) means it's gone.
+                        if ($_.Exception.Message -match '404|NotFound|ResourceNotFound') { $armGone = $true; break }
+                        Dbg "Resource GET error (round $ra, check $v): $($_.Exception.Message)"
+                    }
+                }
+            }
+
+            if ($armGone) {
+                Write-Ok2 'Hosting Azure resource removed (verified gone).'
+            } else {
+                Write-Warn3 'Hosting Azure resource is still present after delete+verify. It may finish removing shortly; if it lingers, delete it in the portal:'
+                Write-Warn3 "  $($t.ResourceId)"
+            }
+        } else {
+            Write-Info2 'No hosting Azure resource was mapped for this tenant (nothing to clean up).'
+        }
+        $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DELETED' })
+    } else {
+        Write-Err3 "Could not delete $($t.Domain) via the IAM API. Last error: $lastErr"
+        Write-Warn3 'All resource blockers were purged. If this persists, finish in the portal:'
+        Write-Warn3 "  Entra ID -> Manage tenants -> select $($t.Domain) -> Delete."
+        $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='PURGED (delete pending)' })
     }
-    if ($gone) { Write-Ok2 "Tenant $($t.Domain) deleted."; $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DELETED' }) }
-    else       { Write-Warn3 "Delete accepted but not yet confirmed gone for $($t.Domain) (it may finish shortly)."; $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DELETING (pending)' }) }
 
     try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
   }

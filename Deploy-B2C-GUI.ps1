@@ -21,8 +21,14 @@ param(
     [bool]   $IncludeBreakglassDefault = $true,
     [bool]   $IncludeTestAppDefault     = $true,
     [string] $BreakglassPrefix          = 'breakglass',
-    [string] $DeployerAppName           = 'B2C-Policy-Deployer'
+    [string] $DeployerAppName           = 'B2C-Policy-Deployer',
+    [switch] $DebugMode
 )
+
+# Surface verbose diagnostics in the log pane. OFF here on the clean branch; the
+# 'debug' branch ships this defaulted ON so users can capture detail for bug
+# reports. A quiet file log under %TEMP% is written regardless of this switch.
+$script:DebugMode = [bool]$DebugMode
 
 if ($env:OS -ne 'Windows_NT') { Write-Error 'This GUI runs on Windows only.'; return }
 Add-Type -AssemblyName System.Windows.Forms
@@ -243,8 +249,20 @@ function Invoke-Graph {
 }
 function Get-AppByName($name){ (Invoke-Graph GET "$GraphBase/v1.0/applications?`$filter=displayName eq '$name'").value | Select-Object -First 1 }
 function Get-OrCreateApp($name,$body){ $e=Get-AppByName $name; if($e){ Write-Info "$name already exists; reusing."; return $e }; return Invoke-Graph POST "$GraphBase/v1.0/applications" $body }
-function Get-SpId($appId){ ((Invoke-Graph GET "$GraphBase/v1.0/servicePrincipals?`$filter=appId eq '$appId'").value | Select-Object -First 1).id }
-function New-SpFor($appId){ try { return (Invoke-Graph POST "$GraphBase/v1.0/servicePrincipals" @{ appId=$appId }).id } catch { return Get-SpId $appId } }
+function Get-SpId($appId){
+    $sp = (Invoke-Graph GET "$GraphBase/v1.0/servicePrincipals?`$filter=appId eq '$appId'").value | Select-Object -First 1
+    if ($sp) { return $sp.id }
+    return $null
+}
+function New-SpFor($appId){
+    try {
+        $sp = Invoke-Graph POST "$GraphBase/v1.0/servicePrincipals" @{ appId=$appId }
+        if ($sp) { return $sp.id }
+        return Get-SpId $appId
+    } catch {
+        return Get-SpId $appId
+    }
+}
 function Bridge-Graph($tenantId){
     try {
         $azTok = $null
@@ -270,22 +288,63 @@ $btnSignIn.Add_Click({
         $lblAccount.Text = "Signed in: $acct"; $lblAccount.ForeColor=$cGreen
         Write-Ok "Signed in as $acct"
 
-        # Tenants
+        # Tenants. List ALL B2C tenants; don't hard-exclude on a per-tenant token
+        # probe (that probe often fails transiently right after create/delete or
+        # when a tenant needs fresh consent — the deploy-time Graph bridge retries
+        # anyway). We still note which ones look immediately reachable.
         $cmbTenant.Items.Clear(); $script:TenantMap=@{}
-        $b2c = Get-AzTenant -ErrorAction SilentlyContinue -WarningAction SilentlyContinue | Where-Object { $_.TenantType -eq 'AAD B2C' }
+        Write-Info 'Fetching B2C tenants...'
+        [System.Windows.Forms.Application]::DoEvents()
+        $b2c = @(Get-AzTenant -ErrorAction SilentlyContinue -WarningAction SilentlyContinue | Where-Object { $_.TenantType -eq 'AAD B2C' })
+        Dbg "Get-AzTenant returned $($b2c.Count) AAD B2C tenant(s)."
         foreach ($t in $b2c) {
-            $ok=$true; try { $null=Get-AzAccessToken -TenantId $t.Id -ErrorAction Stop -WarningAction SilentlyContinue } catch { $ok=$false }
-            if ($ok) { $dom=($t.Domains|Select-Object -First 1); $label="$($t.Name)  ($dom)"; [void]$cmbTenant.Items.Add($label); $script:TenantMap[$label]=@{ TenantName=$t.Name; TenantId=$t.Id; Domain=$dom } }
+            [System.Windows.Forms.Application]::DoEvents()
+            $reach=$true
+            try { $null=Get-AzAccessToken -TenantId $t.Id -ErrorAction Stop -WarningAction SilentlyContinue } catch { $reach=$false; Dbg "Token probe failed for $($t.Name): $($_.Exception.Message)" }
+            $dom=($t.Domains|Select-Object -First 1)
+            $label="$($t.Name)  ($dom)" + $(if(-not $reach){'  [needs sign-in]'}else{''})
+            [void]$cmbTenant.Items.Add($label)
+            $script:TenantMap[$label]=@{ TenantName=$t.Name; TenantId=$t.Id; Domain=$dom }
         }
         if ($cmbTenant.Items.Count -gt 0) { $cmbTenant.SelectedIndex=0; $cmbTenant.Enabled=-not $chkCreate.Checked }
-        Write-Ok "Found $($cmbTenant.Items.Count) usable B2C tenant(s)."
+        Write-Ok "Found $($cmbTenant.Items.Count) B2C tenant(s)."
 
-        # Subscriptions (for create path)
-        $cmbSub.Items.Clear(); $script:SubMap=@{}
-        foreach ($s in (Get-AzSubscription -ErrorAction SilentlyContinue -WarningAction SilentlyContinue | Sort-Object Name)) {
-            $label="$($s.Name)  ($($s.Id))"; [void]$cmbSub.Items.Add($label); $script:SubMap[$label]=$s.Id
+        # Subscriptions — run in a background job with a 30s timeout so the UI
+        # thread never blocks. DoEvents keeps the window alive while we poll.
+        $cmbSub.Items.Clear(); $script:SubMap=@{}; $script:SubTenantMap=@{}
+        Write-Info 'Fetching subscriptions...'
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            $ctx = Get-AzContext
+            $subJob = Start-Job -ScriptBlock {
+                param($tid)
+                Import-Module Az.Accounts -ErrorAction SilentlyContinue
+                Get-AzSubscription -TenantId $tid -ErrorAction SilentlyContinue -WarningAction SilentlyContinue |
+                    Sort-Object Name | Select-Object Name,Id,TenantId
+            } -ArgumentList $ctx.Tenant.Id
+
+            $deadline = (Get-Date).AddSeconds(30)
+            while ($subJob.State -eq 'Running' -and (Get-Date) -lt $deadline) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 200
+            }
+
+            if ($subJob.State -eq 'Completed') {
+                $subs = Receive-Job $subJob
+                foreach ($s in $subs) {
+                    $label="$($s.Name)  ($($s.Id))"; [void]$cmbSub.Items.Add($label); $script:SubMap[$label]=$s.Id; $script:SubTenantMap[$label]=$s.TenantId
+                }
+                if ($cmbSub.Items.Count -gt 0) { $cmbSub.SelectedIndex=0 }
+                Write-Ok "Found $($cmbSub.Items.Count) subscription(s)."
+            } else {
+                Stop-Job $subJob -ErrorAction SilentlyContinue
+                Write-Warn2 "Subscription fetch timed out. Re-click Sign in to retry (only needed for the Create tenant path)."
+            }
+            Remove-Job $subJob -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Warn2 "Could not fetch subscriptions: $($_.Exception.Message). Re-click Sign in to retry."
         }
-        if ($cmbSub.Items.Count -gt 0) { $cmbSub.SelectedIndex=0 }
+
         $btnDeploy.Enabled=$true
         Spin $false
     } catch { Spin $false; Write-Err2 "Sign-in failed: $($_.Exception.Message)" }
@@ -299,37 +358,197 @@ $chkCreate.Add_CheckedChanged({
 #endregion
 
 #region ---------- Create tenant ----------
-function New-B2CTenantFromGui {
-    if ($cmbSub.SelectedItem -eq $null) { Write-Err2 'Pick a subscription.'; return $null }
-    $name = $txtName.Text.Trim()
-    if ($name -notmatch '^[a-zA-Z0-9]{1,60}$') { Write-Err2 'Tenant name must be 1-60 letters/digits.'; return $null }
-    $subId=$script:SubMap[$cmbSub.SelectedItem]; $display=$txtDisplay.Text.Trim(); if(-not $display){$display=$name}
-    $rg=$txtRg.Text.Trim(); $region=$txtRegion.Text.Trim(); $country=$txtCountry.Text.Trim()
-    $dataLoc=$cmbData.SelectedItem; $sku=$cmbSku.SelectedItem; $fullName="$name.onmicrosoft.com"; $apiVersion='2021-04-01'
+function New-B2CTenant($subId,$name,$display,$rg,$region,$country,$dataLoc,$sku){
+    if(-not $display){$display=$name}
+    $fullName="$name.onmicrosoft.com"; $apiVersion='2021-04-01'
     Write-Section "Creating tenant $fullName"
-    Set-AzContext -Subscription $subId -ErrorAction Stop | Out-Null
+    Write-Info 'Switching subscription context...'
+    # Resolve the subscription first and then explicitly switch to it. Some
+    # environments reject a tenant+subscription combination that was cached from
+    # a previous sign-in, so we validate the subscription and fall back safely.
+    $subTid = $null
+    try { if ($Work.SubTenantId) { $subTid = $Work.SubTenantId } elseif ($Work.HomeTenantId) { $subTid = $Work.HomeTenantId } } catch {}
+
+    $sub = $null
+    try {
+        $sub = Get-AzSubscription -SubscriptionId $subId -ErrorAction Stop -WarningAction SilentlyContinue
+    } catch {
+        Dbg "Get-AzSubscription($subId) failed: $($_.Exception.Message)"
+    }
+    if (-not $sub -and $subTid) {
+        try {
+            $sub = Get-AzSubscription -SubscriptionId $subId -TenantId $subTid -ErrorAction Stop -WarningAction SilentlyContinue
+        } catch {
+            Dbg "Get-AzSubscription($subId, tenant=$subTid) failed: $($_.Exception.Message)"
+        }
+    }
+
+    $ctxSet = $false
+    if ($sub) {
+        if ($subTid) {
+            try { Set-AzContext -Tenant $subTid -Subscription $sub.Id -ErrorAction Stop | Out-Null; $ctxSet = $true }
+            catch { Dbg "Set-AzContext -Tenant $subTid -Subscription $($sub.Id) failed: $($_.Exception.Message)" }
+        }
+        if (-not $ctxSet) {
+            try { Set-AzContext -Subscription $sub.Id -ErrorAction Stop | Out-Null; $ctxSet = $true }
+            catch { Dbg "Set-AzContext -Subscription $($sub.Id) failed: $($_.Exception.Message)" }
+        }
+        if (-not $ctxSet) {
+            try { Select-AzSubscription -SubscriptionId $sub.Id -ErrorAction Stop | Out-Null; $ctxSet = $true }
+            catch { Dbg "Select-AzSubscription($($sub.Id)) failed: $($_.Exception.Message)" }
+        }
+    }
+
+    if (-not $ctxSet) {
+        Write-Err2 "Could not switch to subscription $subId in this Azure context. Re-click Sign in and retry."; return $null
+    }
+    Write-Info 'Checking resource provider...'
+    $ctxSub = $null
+    try { $ctxSub = (Get-AzContext).Subscription.Id } catch {}
+    Dbg "Provider check running in subscription context: $ctxSub (target sub: $subId)"
     $prov = Get-AzResourceProvider -ProviderNamespace Microsoft.AzureActiveDirectory -ErrorAction SilentlyContinue
+    $curState = if ($prov) { $prov[0].RegistrationState } else { '(none)' }
+    Dbg "Initial Microsoft.AzureActiveDirectory state: $curState"
     if (-not $prov -or $prov[0].RegistrationState -ne 'Registered') {
-        Write-Info 'Registering provider...'
-        Register-AzResourceProvider -ProviderNamespace Microsoft.AzureActiveDirectory | Out-Null
-        $st=$null
+        Write-Info "Registering provider Microsoft.AzureActiveDirectory (current state: $curState)..."
+        $regForbidden = $false
+        try { Register-AzResourceProvider -ProviderNamespace Microsoft.AzureActiveDirectory -ErrorAction Stop | Out-Null; Dbg 'Register-AzResourceProvider call accepted.' }
+        catch {
+            $rerr = $_.Exception.Message
+            Write-Warn2 "Register call returned: $rerr"; Dbg "Register-AzResourceProvider error: $rerr"
+            if ($rerr -match '403|Forbidden|does not have authorization|AuthorizationFailed') { $regForbidden = $true }
+        }
+        if ($regForbidden) {
+            Write-Err2 "Not authorized to register 'Microsoft.AzureActiveDirectory' on subscription $ctxSub."
+            Write-Err2 "Your account ($(try { (Get-AzContext).Account.Id } catch { 'current user' })) needs the 'Microsoft.AzureActiveDirectory/register/action' permission (Contributor or Owner on the subscription)."
+            Write-Warn2 'Fix it one of these ways, then re-run Deploy:'
+            Write-Warn2 '  - Portal: Subscription -> Resource providers -> search "Microsoft.AzureActiveDirectory" -> Register.'
+            Write-Warn2 '  - Or have an Owner grant you Contributor on the subscription (or run as an account that has it).'
+            Write-Warn2 "  - CLI: az provider register --namespace Microsoft.AzureActiveDirectory --subscription $ctxSub"
+            return $null
+        }
+        $st=$curState
         for ($r=1; $r -le 30; $r++) {
             Pump-Sleep 8
-            $st=(Get-AzResourceProvider -ProviderNamespace Microsoft.AzureActiveDirectory)[0].RegistrationState
+            try {
+                $p = Get-AzResourceProvider -ProviderNamespace Microsoft.AzureActiveDirectory -ErrorAction Stop
+                $st = $p[0].RegistrationState
+            } catch { Dbg "Get-AzResourceProvider error ($r/30): $($_.Exception.Message)"; $st = "(read error: $($_.Exception.Message))" }
             if ($st -eq 'Registered') { break }
-            Write-Info "Provider registration state: $st ($r/30)..."
+            Write-Info "Provider registration state: $st ($r/30; ~$([int]($r*8))s elapsed)..."
+            # Some subscriptions need the registration nudged again if it never
+            # leaves 'NotRegistered' (the first call can be dropped silently).
+            if ($st -eq 'NotRegistered' -and ($r % 4 -eq 0)) {
+                Write-Info 'Still NotRegistered; re-issuing the registration request...'
+                try { Register-AzResourceProvider -ProviderNamespace Microsoft.AzureActiveDirectory -ErrorAction Stop | Out-Null; Dbg "Re-issued Register at iteration $r." }
+                catch {
+                    $rerr2 = $_.Exception.Message
+                    Write-Warn2 "Re-register call returned: $rerr2"
+                    if ($rerr2 -match '403|Forbidden|does not have authorization|AuthorizationFailed') {
+                        Write-Err2 "Not authorized to register 'Microsoft.AzureActiveDirectory' on subscription $ctxSub. Grant Contributor/Owner or register it in the portal, then re-run."
+                        return $null
+                    }
+                }
+            }
         }
-        if ($st -ne 'Registered') { Write-Err2 "Provider Microsoft.AzureActiveDirectory did not reach 'Registered' (last state: $st). Try again shortly."; return $null }
+        if ($st -ne 'Registered') {
+            Write-Err2 "Provider Microsoft.AzureActiveDirectory did not reach 'Registered' (last state: $st)."
+            Write-Warn2 "Check that your account can register providers on subscription $ctxSub (needs Contributor/Owner), or register it once in the portal: Subscription -> Resource providers -> Microsoft.AzureActiveDirectory -> Register."
+            return $null
+        }
+        Write-Ok 'Provider Microsoft.AzureActiveDirectory registered.'
+    } else {
+        Write-Ok 'Provider already registered.'
     }
+    Write-Info 'Checking resource group...'
     if (-not (Get-AzResourceGroup -Name $rg -ErrorAction SilentlyContinue)) { New-AzResourceGroup -Name $rg -Location $region | Out-Null }
     $path = "/subscriptions/$subId/resourceGroups/$rg/providers/Microsoft.AzureActiveDirectory/b2cDirectories/$fullName`?api-version=$apiVersion"
     $body = @{ location=$dataLoc; sku=@{name=$sku;tier='A0'}; properties=@{ createTenantProperties=@{ displayName=$display; countryCode=$country } } } | ConvertTo-Json -Depth 10
     Write-Info "Submitting creation request..."
     $resp = Invoke-AzRestMethod -Method PUT -Path $path -Payload $body
     if ($resp.StatusCode -notin 200,201,202) { Write-Err2 "Create failed (HTTP $($resp.StatusCode)): $($resp.Content)"; return $null }
-    $newId=$null
-    for ($k=1;$k -le 15;$k++){ try { $g=Invoke-AzRestMethod -Method GET -Path $path; if($g.StatusCode -in 200,201){ $newId=($g.Content|ConvertFrom-Json).properties.tenantId; if($newId){break} } } catch {}; Write-Info "Provisioning... (check $k)"; Pump-Sleep 10 }
-    if (-not $newId) { Write-Err2 'Created but could not read tenantId; re-open and pick it from the list.'; return $null }
+
+    # Pull a header value out of the Invoke-AzRestMethod response, tolerant of the
+    # different header container types across Az versions.
+    function Get-RespHeader($r,$name){
+        try {
+            $h=$r.Headers
+            if ($null -eq $h) { return $null }
+            if ($h -is [System.Net.Http.Headers.HttpResponseHeaders]) {
+                $vals=$null; if ($h.TryGetValues($name,[ref]$vals)) { return ($vals|Select-Object -First 1) }; return $null
+            }
+            foreach ($kv in $h) { if ($kv.Key -eq $name) { $v=$kv.Value; if ($v -is [array]) { return ($v|Select-Object -First 1) } else { return $v } } }
+        } catch {}
+        return $null
+    }
+    # GET an absolute ARM URL, falling back to -Path on older Az without -Uri.
+    function Invoke-AzAbs($u){
+        try { return Invoke-AzRestMethod -Method GET -Uri $u -ErrorAction Stop }
+        catch { try { return Invoke-AzRestMethod -Method GET -Path (([uri]$u).PathAndQuery) -ErrorAction Stop } catch { return $null } }
+    }
+
+    # The tenantId is sometimes already present in the PUT response body.
+    $newId = $null
+    try { if ($resp.Content) { $newId = ($resp.Content | ConvertFrom-Json).properties.tenantId } } catch {}
+    if ($newId) { Dbg "tenantId resolved from PUT response: $newId" }
+
+    # Canonical ARM async pattern: B2C create returns 202 + an Azure-AsyncOperation
+    # (or Location) header. The resource GET 404s until creation completes. Some
+    # RPs (incl. microsoft.azureactivedirectory) don't return a parseable .status
+    # on the operation URL, so we DON'T rely on it alone: each iteration we check
+    # the async status AND try to resolve the tenantId from the resource GET AND
+    # from Get-AzTenant by domain. The first signal that yields an id wins.
+    $asyncUrl = Get-RespHeader $resp 'Azure-AsyncOperation'
+    if (-not $asyncUrl) { $asyncUrl = Get-RespHeader $resp 'Location' }
+    if ($asyncUrl) { Dbg "Async operation URL: $asyncUrl" }
+
+    if (-not $newId) {
+        for ($k=1; $k -le 36 -and -not $newId; $k++) {
+            # 1) Async operation status (best-effort; may be empty for this RP).
+            $os=$null; $op=$null
+            if ($asyncUrl) {
+                try {
+                    $op = Invoke-AzAbs $asyncUrl
+                    if ($op -and $op.Content) { try { $os = ($op.Content | ConvertFrom-Json).status } catch {} }
+                    if ($k -le 2) { Dbg "Async op HTTP=$($op.StatusCode) body=$($op.Content)" }
+                } catch { Dbg "Async poll error: $($_.Exception.Message)" }
+                if ($os -match 'Failed|Canceled') {
+                    $eCode=$null; $eMsg=$null
+                    try { $j=$op.Content|ConvertFrom-Json; $eCode=$j.error.code; $eMsg=$j.error.message } catch {}
+                    Dbg "Provisioning $os raw: $($op.Content)"
+                    if ($eMsg -match 'PerSubscriptionTenantLimit' -or $eMsg -match 'resource quota exceeded') {
+                        $consumed=$null; $allowed=$null
+                        try { if ($eMsg -match "allowed\s*=\s*'(\d+)'") { $allowed=$Matches[1] }; if ($eMsg -match "consumed\s*=\s*'(\d+)'") { $consumed=$Matches[1] } } catch {}
+                        Write-Err2 "Subscription B2C tenant quota reached ($consumed/$allowed). Azure caps B2C tenants per subscription — delete unused tenants or pick a different subscription, then try again."
+                    } elseif ($eCode -or $eMsg) {
+                        Write-Err2 "Provisioning $os ($eCode): $eMsg"
+                    } else {
+                        Write-Err2 "Provisioning $os. Detail: $($op.Content)"
+                    }
+                    return $null
+                }
+            }
+
+            # 2) Resource GET — returns the tenantId once the directory exists.
+            try {
+                $g = Invoke-AzRestMethod -Method GET -Path $path
+                if ($g -and $g.Content) { try { $jc=$g.Content|ConvertFrom-Json; if ($jc.properties.tenantId) { $newId=$jc.properties.tenantId; Dbg "tenantId from resource GET: $newId" } } catch {} }
+            } catch { Dbg "Resource GET error ($k): $($_.Exception.Message)" }
+            if ($newId) { break }
+
+            # 3) Directory list — succeeds even when the ARM GET hasn't caught up.
+            try {
+                $match = Get-AzTenant -ErrorAction SilentlyContinue -WarningAction SilentlyContinue |
+                         Where-Object { ($_.Domains -contains $fullName) -or ($_.Name -eq $display) } | Select-Object -First 1
+                if ($match) { $newId=$match.Id; Dbg "tenantId from Get-AzTenant: $newId"; break }
+            } catch { Dbg "Get-AzTenant poll error ($k): $($_.Exception.Message)" }
+
+            Write-Info "Provisioning... (check $k/36; op=$os)"
+            Pump-Sleep 10
+        }
+    }
+
+    if (-not $newId) { Write-Err2 'Tenant resource was created but its tenantId did not become readable in time. Re-open the app and pick it from the "Existing tenant" list (it usually appears within a few minutes), then Deploy again.'; return $null }
     Write-Ok "Tenant created: $fullName (tenantId $newId)"
     return [pscustomobject]@{ TenantName=$display; TenantId=$newId; Domain=$fullName }
 }
@@ -337,6 +556,7 @@ function New-B2CTenantFromGui {
 
 #region ---------- Deploy ----------
 function Deploy-Foundation($target,$starterPack,$includeBg,$includeTa){
+    if ($DebugMode) { Write-Info "Deploy engine build 2026-06-09-r11 starting for $($target.Domain)" }
     $tenantDomain=$target.Domain; $tenantShort=($tenantDomain -replace '\.onmicrosoft\.com$',''); $tenantId=$target.TenantId
     Write-Section "Connecting to $tenantDomain via Microsoft Graph"
     $ok=$false
@@ -347,7 +567,24 @@ function Deploy-Foundation($target,$starterPack,$includeBg,$includeTa){
 
     Write-Section 'Waiting for the tenant to accept Graph admin operations'
     $ready=$false
-    for ($g=1;$g -le 30;$g++){ try { Invoke-Graph GET "$GraphBase/v1.0/applications?`$top=1" | Out-Null; $ready=$true; break } catch { Write-Info "Directory still provisioning ($g/30); waiting 20s..."; Pump-Sleep 20; Bridge-Graph $tenantId | Out-Null } }
+    for ($g=1;$g -le 30;$g++){
+        try { Invoke-Graph GET "$GraphBase/v1.0/applications?`$top=1" | Out-Null; $ready=$true; break }
+        catch {
+            $em = $_.Exception.Message
+            Dbg "Readiness probe ${g}: $em"
+            # Surface the real reason instead of a blind "still provisioning".
+            if ($em -match 'Authentication|Authorization|token|401|403|InvalidAuthenticationToken|expired') {
+                Write-Info "Auth not ready ($g/30); re-bridging token... ($em)"
+            } else {
+                Write-Info "Directory still provisioning ($g/30): $em"
+            }
+            Pump-Sleep 20
+            # Force a fresh token for THIS tenant id (avoids reusing a cached token
+            # from a deleted tenant that shared the same name/domain).
+            try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
+            if (-not (Bridge-Graph $tenantId)) { Write-Info "Re-bridge failed; will retry." }
+        }
+    }
     if (-not $ready) { Write-Err2 'Tenant not ready for Graph admin ops yet. Wait ~5 min and deploy again (idempotent).'; return }
     Write-Ok 'Tenant ready for Graph operations.'
 
@@ -362,12 +599,20 @@ function Deploy-Foundation($target,$starterPack,$includeBg,$includeTa){
     if (-not $iefAppId) { Write-Err2 'IEF app returned no appId — tenant not fully ready. Deploy again shortly.'; return }
     $es = $iefApp.api.oauth2PermissionScopes | Where-Object { $_.value -eq 'user_impersonation' } | Select-Object -First 1; if ($es){ $iefScopeId=$es.id }
     Invoke-Graph PATCH "$GraphBase/v1.0/applications/$($iefApp.id)" @{ identifierUris=@("https://$tenantDomain/$iefAppId") } | Out-Null
-    $iefSpId=New-SpFor $iefAppId; Write-Ok "IdentityExperienceFramework ready ($iefAppId)"
+    $iefSpId=New-SpFor $iefAppId
+    if (-not $iefSpId) { Write-Warn2 'IEF service principal was not created; retrying the deployment may succeed once the tenant catches up.'; return }
+    Write-Ok "IdentityExperienceFramework ready ($iefAppId)"
     $proxyApp = Get-OrCreateApp 'ProxyIdentityExperienceFramework' @{ displayName='ProxyIdentityExperienceFramework'; signInAudience='AzureADMyOrg'; isFallbackPublicClient=$true
         publicClient=@{ redirectUris=@('myapp://auth') }
         requiredResourceAccess=@(@{ resourceAppId=$iefAppId; resourceAccess=@(@{id=$iefScopeId;type='Scope'}) }, @{ resourceAppId=$graphAppId; resourceAccess=@(@{id=$graphOpenId;type='Scope'},@{id=$graphOfflineAccess;type='Scope'}) }) }
-    $proxyAppId=$proxyApp.appId; $proxySpId=New-SpFor $proxyAppId; Write-Ok "ProxyIdentityExperienceFramework ready ($proxyAppId)"
+    $proxyAppId=$proxyApp.appId; $proxySpId=New-SpFor $proxyAppId
+    if (-not $proxySpId) { Write-Warn2 'Proxy IEF service principal was not created; retrying the deployment may succeed once the tenant catches up.'; return }
+    Write-Ok "ProxyIdentityExperienceFramework ready ($proxyAppId)"
     $graphSpId=Get-SpId $graphAppId
+    if (-not $graphSpId) {
+        Write-Warn2 'Microsoft Graph service principal is not yet available; cannot finish delegated consent. Retry after the tenant is fully ready.'
+        return
+    }
     foreach ($g in @(@($proxySpId,$iefSpId,'user_impersonation'),@($proxySpId,$graphSpId,'openid offline_access'),@($iefSpId,$graphSpId,'openid offline_access'))) {
         try { Invoke-Graph POST "$GraphBase/v1.0/oauth2PermissionGrants" @{ clientId=$g[0]; consentType='AllPrincipals'; resourceId=$g[1]; scope=$g[2] } | Out-Null } catch { Dbg "oauth2PermissionGrant ($($g[2])) skipped: $($_.Exception.Message)" }
     }
@@ -376,58 +621,201 @@ function Deploy-Foundation($target,$starterPack,$includeBg,$includeTa){
     # 3b deployer
     Write-Section 'App-only deployer'
     $graphSp = (Invoke-Graph GET "$GraphBase/v1.0/servicePrincipals?`$filter=appId eq '$graphAppId'").value | Select-Object -First 1
+    if (-not $graphSp -or -not $graphSp.appRoles) {
+        Write-Warn2 'Microsoft Graph service principal/app-role metadata is not yet usable; retrying the deployer setup may succeed.'
+        return
+    }
     $roleKeyset = ($graphSp.appRoles | Where-Object { $_.value -eq 'TrustFrameworkKeySet.ReadWrite.All' -and $_.allowedMemberTypes -contains 'Application' }).id
     $rolePolicy = ($graphSp.appRoles | Where-Object { $_.value -eq 'Policy.ReadWrite.TrustFramework' -and $_.allowedMemberTypes -contains 'Application' }).id
+    if (-not $roleKeyset -or -not $rolePolicy) {
+        Write-Warn2 'Microsoft Graph app-role IDs were not resolved; the deployer token may be missing TrustFramework permissions.'
+        return
+    }
     $deployer = Get-OrCreateApp $DeployerAppName @{ displayName=$DeployerAppName; signInAudience='AzureADMyOrg'; requiredResourceAccess=@(@{ resourceAppId=$graphAppId; resourceAccess=@(@{id=$roleKeyset;type='Role'},@{id=$rolePolicy;type='Role'}) }) }
-    $deployerAppId=$deployer.appId; $deployerSpId=New-SpFor $deployerAppId
-    foreach ($rid in @($roleKeyset,$rolePolicy)) { try { Invoke-Graph POST "$GraphBase/v1.0/servicePrincipals/$deployerSpId/appRoleAssignments" @{ principalId=$deployerSpId; resourceId=$graphSpId; appRoleId=$rid } | Out-Null } catch { Dbg "appRoleAssignment $rid skipped: $($_.Exception.Message)" } }
+    $deployerAppId=$deployer.appId
+    if (-not $deployerAppId) { Write-Warn2 'Deployer app was not created; cannot continue.'; return }
+    $deployerSpId=New-SpFor $deployerAppId
+    if (-not $deployerSpId) { Write-Warn2 'Deployer service principal was not created; cannot continue.'; return }
+    # A just-created SP may not be replicated yet, so the appRoleAssignment POST can
+    # 404 (ResourceNotFound). Retry with backoff and VERIFY each assignment landed —
+    # silently skipping this is what makes the app-only token never gain its roles.
+    foreach ($rid in @($roleKeyset,$rolePolicy)) {
+        $assigned=$false
+        for ($a=1; $a -le 8 -and -not $assigned; $a++) {
+            try {
+                Invoke-Graph POST "$GraphBase/v1.0/servicePrincipals/$deployerSpId/appRoleAssignments" @{ principalId=$deployerSpId; resourceId=$graphSpId; appRoleId=$rid } | Out-Null
+                $assigned=$true
+            } catch {
+                $msg=$_.Exception.Message
+                if ($msg -match 'already exists|conflict|Permission being assigned was already assigned') { $assigned=$true; break }
+                Dbg "appRoleAssignment $rid attempt $a`: $msg"; Pump-Sleep 3
+            }
+        }
+        if (-not $assigned) { Write-Warn2 "Could not assign Graph role $rid to the deployer (will retry token anyway)." }
+    }
+    # Confirm both roles are actually present before relying on the app-only token.
+    try {
+        $have = @((Invoke-Graph GET "$GraphBase/v1.0/servicePrincipals/$deployerSpId/appRoleAssignments").value | ForEach-Object { $_.appRoleId })
+        $need = @($roleKeyset,$rolePolicy) | Where-Object { $have -notcontains $_ }
+        if ($need) { Write-Warn2 "Deployer is missing $($need.Count) Graph role assignment(s); token may lack permissions." }
+        else { Write-Ok 'Deployer Graph roles assigned.' }
+    } catch { Dbg "Role-assignment verify failed: $($_.Exception.Message)" }
     $deployerSecret = (Invoke-Graph POST "$GraphBase/v1.0/applications/$($deployer.id)/addPassword" @{ passwordCredential=@{ displayName="deploy-$(Get-Date -Format yyyyMMddHHmmss)" } }).secretText
     Write-Ok "Deployer ready ($deployerAppId)"
     $script:AppToken=$null
-    function Get-AppToken2($appId,$secret){ $b=@{client_id=$appId;client_secret=$secret;scope='https://graph.microsoft.com/.default';grant_type='client_credentials'}; for($n=1;$n -le 8;$n++){ try { return (Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$tenantId/oauth2/v2.0/token" -Body $b -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop).access_token } catch { Write-Info "Deployer token not ready ($n/8)..."; Pump-Sleep 15 } }; return $null }
+    function Get-AppToken2($appId,$secret){ $b=@{client_id=$appId;client_secret=$secret;scope='https://graph.microsoft.com/.default';grant_type='client_credentials'}; for($n=1;$n -le 12;$n++){ try { return (Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$tenantId/oauth2/v2.0/token" -Body $b -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop).access_token } catch { Write-Info "Deployer token not ready ($n)..."; Pump-Sleep 5 } }; return $null }
     function Invoke-GA($m,$u,$bytes,$ct){ $h=@{Authorization="Bearer $script:AppToken"}; if($bytes){ return Invoke-RestMethod -Method $m -Uri $u -Headers $h -Body $bytes -ContentType $ct -ErrorAction Stop } else { return Invoke-RestMethod -Method $m -Uri $u -Headers $h -ErrorAction Stop } }
     function Invoke-GAjson($m,$u,$obj){ $h=@{Authorization="Bearer $script:AppToken"}; if($obj){ return Invoke-RestMethod -Method $m -Uri $u -Headers $h -Body ($obj|ConvertTo-Json -Depth 20) -ContentType 'application/json' -ErrorAction Stop } else { return Invoke-RestMethod -Method $m -Uri $u -Headers $h -ErrorAction Stop } }
     Write-Info 'Acquiring app-only token...'
     $script:AppToken = Get-AppToken2 $deployerAppId $deployerSecret
-    $cOk=$false; for($n=1;$n -le 10;$n++){ try { Invoke-GAjson GET "$GraphBase/beta/trustFramework/keySets" | Out-Null; $cOk=$true; break } catch { Write-Info "Permissions propagating ($n/10)..."; Pump-Sleep 20; $script:AppToken=Get-AppToken2 $deployerAppId $deployerSecret } }
+    $cOk=$false; for($n=1;$n -le 30;$n++){ try { Invoke-GAjson GET "$GraphBase/beta/trustFramework/keySets" | Out-Null; $cOk=$true; break } catch { Write-Info "Waiting for deployer permissions to activate ($n)..."; Pump-Sleep 5; $script:AppToken=Get-AppToken2 $deployerAppId $deployerSecret } }
     if ($cOk){ Write-Ok 'App-only token active.' } else { Write-Warn2 'App-only permissions not active yet; keys/policies may fail — deploy again.' }
 
     # 3c keys
     Write-Section 'Policy keys'
     function Get-KS($id){ try { return Invoke-GAjson GET "$GraphBase/beta/trustFramework/keySets/$id" } catch { return $null } }
-    function New-Key($name,$use){ $id="B2C_1A_$name"; $ks=Get-KS $id; if(-not $ks){ try { $ks=Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets" @{id=$name}; $id=$ks.id } catch {} }; if($ks -and $ks.keys -and @($ks.keys).Count -gt 0){ Write-Info "$id already has a key."; return }; try { Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets/$id/generateKey" @{use=$use;kty='RSA'} | Out-Null; Write-Ok "Key $id ($use) ready" } catch { Write-Err2 "generateKey ${id}: $($_.Exception.Message)" } }
-    function New-Secret($name,$val,$use){ $id="B2C_1A_$name"; $ks=Get-KS $id; if(-not $ks){ try { $ks=Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets" @{id=$name}; $id=$ks.id } catch {} }; if($ks -and $ks.keys -and @($ks.keys).Count -gt 0){ Write-Info "$id already has a secret."; return }; try { Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets/$id/uploadSecret" @{use=$use;k=$val} | Out-Null; Write-Ok "Manual secret $id ready" } catch { Write-Err2 "uploadSecret ${id}: $($_.Exception.Message)" } }
+    # The FIRST trustFramework write on a brand-new tenant frequently 500s (backend
+    # cold-start), which previously left the signing key set missing and then made
+    # every policy upload 400. Create the key set with its own retry loop, re-reading
+    # it each pass so a 500-that-actually-created doesn't produce a duplicate.
+    function Ensure-KeySet($id,$name){
+        $ks=Get-KS $id; if($ks){ return $ks }
+        for($c=1;$c -le 10;$c++){
+            try { $ks=Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets" @{id=$name}; if($ks){ return $ks } }
+            catch { Dbg "keySet create $id attempt $c/10: $($_.Exception.Message)"; if($c -eq 1){ Write-Info "$id backend warming up (new tenants can take 1-2 min); retrying..." } }
+            Pump-Sleep 10
+            $ks=Get-KS $id; if($ks){ return $ks }
+        }
+        return $null
+    }
+    function New-Key($name,$use){
+        $id="B2C_1A_$name"
+        for($a=1;$a -le 8;$a++){
+            $ks=Ensure-KeySet $id $name
+            if(-not $ks){ Dbg "New-Key ${id}: key set not ready (attempt $a/8)"; if($a -lt 8){ Pump-Sleep 8; continue }; Write-Err2 "Key ${id}: key set could not be created (backend kept failing)."; return }
+            $realId = if($ks.id){ $ks.id } else { $id }
+            if($ks.keys -and @($ks.keys).Count -gt 0){ Write-Info "$realId already has a key."; return }
+            try { Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets/$realId/generateKey" @{use=$use;kty='RSA'} | Out-Null; Write-Ok "Key $realId ($use) ready"; return }
+            catch {
+                $em=$_.Exception.Message; Dbg "generateKey $realId attempt $a/8: $em"
+                $chk=Get-KS $realId; if($chk -and $chk.keys -and @($chk.keys).Count -gt 0){ Write-Ok "Key $realId ($use) ready"; return }
+                if($a -lt 8){ Pump-Sleep 8 } else { Write-Err2 "generateKey ${realId}: $em" }
+            }
+        }
+    }
+    function New-Secret($name,$val,$use){
+        $id="B2C_1A_$name"
+        for($a=1;$a -le 8;$a++){
+            $ks=Ensure-KeySet $id $name
+            if(-not $ks){ Dbg "New-Secret ${id}: key set not ready (attempt $a/8)"; if($a -lt 8){ Pump-Sleep 8; continue }; Write-Err2 "Secret ${id}: key set could not be created (backend kept failing)."; return }
+            $realId = if($ks.id){ $ks.id } else { $id }
+            if($ks.keys -and @($ks.keys).Count -gt 0){ Write-Info "$realId already has a secret."; return }
+            try { Invoke-GAjson POST "$GraphBase/beta/trustFramework/keySets/$realId/uploadSecret" @{use=$use;k=$val} | Out-Null; Write-Ok "Manual secret $realId ready"; return }
+            catch {
+                $em=$_.Exception.Message; Dbg "uploadSecret $realId attempt $a/8: $em"
+                $chk=Get-KS $realId; if($chk -and $chk.keys -and @($chk.keys).Count -gt 0){ Write-Ok "Manual secret $realId ready"; return }
+                if($a -lt 8){ Pump-Sleep 8 } else { Write-Err2 "uploadSecret ${realId}: $em" }
+            }
+        }
+    }
     New-Key 'TokenSigningKeyContainer' 'sig'; New-Key 'TokenEncryptionKeyContainer' 'enc'
     if ($starterPack -match 'Social') { New-Secret 'FacebookSecret' 'placeholder_replace_with_real_facebook_app_secret' 'sig' }
 
     # 3d policies
     Write-Section "SUSI starter pack ($starterPack)"
-    $rawBase="https://raw.githubusercontent.com/Azure-Samples/active-directory-b2c-custom-policy-starterpack/master/$starterPack"
-    $localPack=if ($script:ScriptDir) { Join-Path $script:ScriptDir "StarterPack\$starterPack" } else { $null }
-    $work=Join-Path $env:TEMP "b2c-starterpack-$tenantShort"; New-Item -ItemType Directory -Path $work -Force | Out-Null
-    $prevProgress=$ProgressPreference; $ProgressPreference='SilentlyContinue'
+    # The whole starter-pack step is wrapped so ANY unexpected error reports its
+    # exact line here instead of bubbling up as a bare "Failed:" with no location.
     try {
-        foreach ($f in 'TrustFrameworkBase.xml','TrustFrameworkLocalization.xml','TrustFrameworkExtensions.xml','SignUpOrSignin.xml','ProfileEdit.xml','PasswordReset.xml') {
-            $dest=Join-Path $work $f
-            $got=$false
-            try { Invoke-WebRequest "$rawBase/$f" -OutFile $dest -UseBasicParsing -ErrorAction Stop; $got=$true }
-            catch {
-                Dbg "Download failed for ${f}: $($_.Exception.Message)"
-                $lf=if ($localPack) { Join-Path $localPack $f } else { $null }
-                if ($lf -and (Test-Path $lf)) { Copy-Item $lf $dest -Force; $got=$true; Write-Warn2 "Download failed for $f; using bundled copy." }
-            }
-            if (-not $got) {
-                if ($f -eq 'TrustFrameworkBase.xml' -or $f -eq 'TrustFrameworkExtensions.xml') { Write-Err2 "Critical policy file $f could not be downloaded or found locally; aborting policy upload."; return }
-                Write-Warn2 "Skipping optional policy file $f."; continue
-            }
-            $xml=(Get-Content $dest -Raw) -replace 'yourtenant\.onmicrosoft\.com',$tenantDomain -replace 'IdentityExperienceFrameworkAppId',$iefAppId -replace 'ProxyIdentityExperienceFrameworkAppId',$proxyAppId
-            $xml=$xml.TrimStart([char]0xFEFF,[char]0xFFFE); $lt=$xml.IndexOf('<?xml'); if($lt -lt 0){$lt=$xml.IndexOf('<')}; if($lt -gt 0){$xml=$xml.Substring($lt)}
-            if ($xml -match 'PolicyId="([^"]+)"') {
-                $polId=$Matches[1]; $uri="$GraphBase/beta/trustFramework/policies/$polId/"+'$value'; $bytes=(New-Object System.Text.UTF8Encoding($false)).GetBytes($xml)
-                try { Invoke-GA PUT $uri $bytes 'application/xml' | Out-Null; Write-Ok "Uploaded $polId" } catch { Write-Err2 "Upload ${polId}: $($_.Exception.Message)" }
-            }
+        $rawBase = "https://raw.githubusercontent.com/Azure-Samples/active-directory-b2c-custom-policy-starterpack/master/$starterPack"
+        $localPack = $null
+        if ($script:ScriptDir) { $localPack = Join-Path $script:ScriptDir "StarterPack\$starterPack" }
+        $workDir = Join-Path $env:TEMP "b2c-starterpack-$tenantShort"
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+        # IEF/Proxy app IDs must exist before substitution; without them every
+        # policy would upload with broken AppId references.
+        $safeIef   = [string]$iefAppId
+        $safeProxy = [string]$proxyAppId
+        if ([string]::IsNullOrWhiteSpace($safeIef) -or [string]::IsNullOrWhiteSpace($safeProxy)) {
+            Write-Err2 "IEF/Proxy app IDs unavailable (ief='$safeIef' proxy='$safeProxy'); cannot upload policies. Deploy again once the tenant is fully ready."
+            return
         }
-    } finally { $ProgressPreference=$prevProgress }
+        Dbg "Policy substitution IDs: tenant=$tenantDomain ief=$safeIef proxy=$safeProxy"
+
+        $prevProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+        try {
+            foreach ($f in 'TrustFrameworkBase.xml','TrustFrameworkLocalization.xml','TrustFrameworkExtensions.xml','SignUpOrSignin.xml','ProfileEdit.xml','PasswordReset.xml') {
+                $critical = ($f -eq 'TrustFrameworkBase.xml' -or $f -eq 'TrustFrameworkExtensions.xml')
+                try {
+                    $dest = Join-Path $workDir $f
+                    $got  = $false
+                    try {
+                        Invoke-WebRequest "$rawBase/$f" -OutFile $dest -UseBasicParsing -ErrorAction Stop
+                        $got = $true
+                    } catch {
+                        Dbg "Download failed for ${f}: $($_.Exception.Message)"
+                        if ($localPack) {
+                            $lf = Join-Path $localPack $f
+                            if (Test-Path $lf) { Copy-Item $lf $dest -Force; $got = $true; Write-Warn2 "Download failed for $f; using bundled copy." }
+                        }
+                    }
+                    if (-not $got) {
+                        if ($critical) { Write-Err2 "Critical policy file $f could not be downloaded or found locally; aborting policy upload."; return }
+                        Write-Warn2 "Skipping optional policy file $f."; continue
+                    }
+
+                    # Coerce content to an explicit string so the substitution and
+                    # the .TrimStart/.Substring calls below can never hit $null.
+                    $raw = ''
+                    if (Test-Path $dest) { $tmp = Get-Content $dest -Raw -ErrorAction SilentlyContinue; if ($null -ne $tmp) { $raw = [string]$tmp } }
+                    if ([string]::IsNullOrWhiteSpace($raw) -and $localPack) {
+                        $lf2 = Join-Path $localPack $f
+                        if (Test-Path $lf2) { $tmp = Get-Content $lf2 -Raw -ErrorAction SilentlyContinue; if ($null -ne $tmp) { $raw = [string]$tmp; Write-Warn2 "Downloaded $f was empty; using bundled copy." } }
+                    }
+                    if ([string]::IsNullOrWhiteSpace($raw)) {
+                        if ($critical) { Write-Err2 "Critical policy file $f is empty; aborting policy upload."; return }
+                        Write-Warn2 "Policy file $f is empty; skipping."; continue
+                    }
+
+                    $xml = [string]($raw -replace 'yourtenant\.onmicrosoft\.com',$tenantDomain -replace 'IdentityExperienceFrameworkAppId',$safeIef -replace 'ProxyIdentityExperienceFrameworkAppId',$safeProxy)
+                    if ([string]::IsNullOrWhiteSpace($xml)) { Write-Warn2 "Policy file $f produced empty content after substitution; skipping."; continue }
+                    $xml = $xml.TrimStart([char]0xFEFF,[char]0xFFFE)
+                    $lt = $xml.IndexOf('<?xml'); if ($lt -lt 0) { $lt = $xml.IndexOf('<') }; if ($lt -gt 0) { $xml = $xml.Substring($lt) }
+
+                    $pm = [regex]::Match($xml,'PolicyId="([^"]+)"')
+                    if ($pm.Success) {
+                        $polId = $pm.Groups[1].Value
+                        $uri   = "$GraphBase/beta/trustFramework/policies/$polId/" + '$value'
+                        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($xml)
+                        # Uploads can 500/400 for a while after the key sets and the
+                        # parent (BasePolicy) land — the backend needs time to index
+                        # the dependency before a child policy validates. Retry
+                        # patiently (this can take 1-2 min on a brand-new tenant).
+                        $uploaded = $false
+                        for ($u=1; $u -le 8 -and -not $uploaded; $u++) {
+                            try { Invoke-GA PUT $uri $bytes 'application/xml' | Out-Null; Write-Ok "Uploaded $polId"; $uploaded = $true }
+                            catch {
+                                $uem = $_.Exception.Message
+                                Dbg "Upload $polId attempt $u/8: $uem"
+                                if ($u -eq 1) { Write-Info "$polId not accepted yet (dependency propagating); retrying..." }
+                                if ($u -lt 8) { Pump-Sleep 15 } else { Write-Err2 "Upload ${polId}: $uem" }
+                            }
+                        }
+                        if (-not $uploaded -and $critical) { Write-Err2 "Critical policy $polId failed to upload; later policies depend on it. Re-run Deploy in a minute (idempotent) — the backend was still warming up."; return }
+                    } else {
+                        Write-Warn2 "No PolicyId found in $f; skipping."
+                    }
+                } catch {
+                    Write-Err2 "Error processing $f at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
+                    if ($critical) { return }
+                }
+            }
+        } finally { $ProgressPreference = $prevProgress }
+    } catch {
+        Write-Err2 "Starter-pack step failed at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
+        return
+    }
 
     # 3e breakglass
     if ($includeBg) {
@@ -464,19 +852,153 @@ function Deploy-Foundation($target,$starterPack,$includeBg,$includeTa){
     Write-Section 'Done'
     Write-Ok "Foundation deployed to $tenantDomain"
     Write-Info "Test: portal -> $tenantDomain -> Identity Experience Framework -> B2C_1A_signup_signin -> Run now."
-    [System.Windows.Forms.MessageBox]::Show("Foundation deployed to $tenantDomain.`n`nTest B2C_1A_signup_signin with the B2C-Test-WebApp (jwt.ms) in the portal.",'Done','OK','Information') | Out-Null
+}
+
+# Runs the create+deploy workload on a background STA runspace so the UI never
+# freezes. Worker logs by enqueuing to a thread-safe queue; a UI Timer drains it.
+function Start-DeployWork {
+    # Pull the existing logic functions verbatim (full source via AST) so we don't
+    # duplicate them. UI-coupled infra (Log/Pump-Sleep/Spin/Dbg) is redefined below
+    # as background-safe versions that the pulled functions will resolve to.
+    $names = 'Write-Section','Write-Ok','Write-Info','Write-Warn2','Write-Err2',
+             'Invoke-Graph','Get-AppByName','Get-OrCreateApp','Get-SpId','New-SpFor',
+             'Bridge-Graph','New-B2CTenant','Deploy-Foundation'
+    $defs = ($names | ForEach-Object { (Get-Command $_).ScriptBlock.Ast.Extent.Text }) -join "`r`n"
+
+    $bg = @'
+function Log($text,$kind='info'){ $Work.Q.Enqueue([pscustomobject]@{ t=$text; k=$kind }) }
+function Pump-Sleep([int]$seconds){ if($seconds -gt 0){ Start-Sleep -Seconds $seconds } }
+function Spin($on){}
+function Dbg($m){ if($DebugMode){ $Work.Q.Enqueue([pscustomobject]@{ t="(debug) $m"; k='info' }) } }
+'@
+    $main = @'
+$DebugMode = [bool]$Work.DebugMode
+if ($DebugMode) { Log "B2C deploy worker build 2026-06-09-r11 (DEBUG mode)" 'ok' }
+$GraphBase='https://graph.microsoft.com'
+$DeployerAppName=$Work.DeployerAppName
+$BreakglassPrefix=$Work.BreakglassPrefix
+$script:ScriptDir=$Work.ScriptDir
+Import-Module Az.Accounts,Az.Resources,Microsoft.Graph.Authentication -ErrorAction SilentlyContinue
+# Load the FULL Az context (incl. subscriptions) exported by the UI thread.
+# A fresh runspace does not share the in-memory context/subscription cache, so
+# without this Set-AzContext -Subscription fails with "valid tenant/subscription".
+if ($Work.CtxFile -and (Test-Path $Work.CtxFile)) {
+    try { Import-AzContext -Path $Work.CtxFile -ErrorAction Stop | Out-Null; Log "Az context imported into worker." 'info' }
+    catch { Log "Could not import Az context: $($_.Exception.Message)" 'warn' }
+} else {
+    Log "No Az context file was provided to the worker (CtxFile='$($Work.CtxFile)')." 'warn'
+}
+$wctx = Get-AzContext -ErrorAction SilentlyContinue
+if (-not $wctx) {
+    Log 'Azure context not available in worker. Click "Sign in to Azure" again, then retry Deploy.' 'err'
+    $Work.Ok=$false; $Work.Done=$true; return
+}
+try { $wsubs = @(Get-AzSubscription -ErrorAction SilentlyContinue -WarningAction SilentlyContinue); Log "Worker sees $($wsubs.Count) subscription(s); context tenant=$($wctx.Tenant.Id)." 'info' } catch { Log "Worker Get-AzSubscription failed: $($_.Exception.Message)" 'warn' }
+try {
+    $target=$null
+    if ($Work.Create) {
+        $target = New-B2CTenant $Work.SubId $Work.Name $Work.Display $Work.Rg $Work.Region $Work.Country $Work.DataLoc $Work.Sku
+    } else {
+        $target = [pscustomobject]@{ TenantName=$Work.TargetName; TenantId=$Work.TargetTenantId; Domain=$Work.TargetDomain }
+    }
+    if ($target) { Deploy-Foundation $target $Work.Pack $Work.Bg $Work.Ta; $Work.Ok=$true } else { $Work.Ok=$false }
+} catch {
+    Log "Failed: $($_.Exception.Message)" 'err'
+    $stk = $_.ScriptStackTrace
+    if ($stk) { foreach ($ln in ($stk -split "`n")) { Log "  at $ln" 'err' } }
+    $pos = $_.InvocationInfo.PositionMessage
+    if ($pos) { foreach ($ln in ($pos -split "`n")) { Log "  $ln" 'err' } }
+    $Work.Ok=$false
+}
+finally { $Work.Done=$true }
+'@
+    $workerText = $bg + "`r`n" + $defs + "`r`n" + $main
+
+    # Export the full Az context (with subscriptions) to a temp file the worker
+    # runspace will import. This is the reliable way to move Az auth across runspaces.
+    $script:CtxFile = Join-Path $env:TEMP "b2c-azctx-$([guid]::NewGuid().ToString('N')).json"
+    try { Save-AzContext -Path $script:CtxFile -Force -ErrorAction Stop | Out-Null; $script:Work.CtxFile = $script:CtxFile }
+    catch { Dbg "Save-AzContext failed: $($_.Exception.Message)"; $script:Work.CtxFile = $null }
+
+    $script:Rs = [runspacefactory]::CreateRunspace()
+    $script:Rs.ApartmentState = 'STA'
+    $script:Rs.ThreadOptions  = 'ReuseThread'
+    $script:Rs.Open()
+    $script:Rs.SessionStateProxy.SetVariable('Work', $script:Work)
+    $script:Ps = [powershell]::Create()
+    $script:Ps.Runspace = $script:Rs
+    [void]$script:Ps.AddScript($workerText)
+    $script:Async = $script:Ps.BeginInvoke()
+
+    $script:Timer = New-Object System.Windows.Forms.Timer
+    $script:Timer.Interval = 120
+    $script:Timer.Add_Tick({
+        $item = $null
+        while ($script:Work.Q.TryDequeue([ref]$item)) { Log $item.t $item.k }
+        if ($script:Work.Done) {
+            $script:Timer.Stop()
+            $i2 = $null
+            while ($script:Work.Q.TryDequeue([ref]$i2)) { Log $i2.t $i2.k }
+            Spin $false; $btnDeploy.Enabled=$true; $btnSignIn.Enabled=$true
+            try { $script:Ps.EndInvoke($script:Async) } catch { Dbg "EndInvoke: $($_.Exception.Message)" }
+            try { $script:Ps.Dispose() } catch {}
+            try { $script:Rs.Close(); $script:Rs.Dispose() } catch {}
+            if ($script:CtxFile -and (Test-Path $script:CtxFile)) { try { Remove-Item $script:CtxFile -Force -ErrorAction SilentlyContinue } catch {} }
+            if ($script:Work.Ok) {
+                [System.Windows.Forms.MessageBox]::Show('Foundation deployment finished. See the log for details.','Done','OK','Information') | Out-Null
+            } else {
+                [System.Windows.Forms.MessageBox]::Show('Deployment finished with errors. See the log.','B2C Deploy','OK','Warning') | Out-Null
+            }
+            $script:Timer.Dispose()
+        }
+    })
+    $script:Timer.Start()
 }
 
 $btnDeploy.Add_Click({
+    # Validate inputs on the UI thread before launching the background worker.
+    if ($chkCreate.Checked) {
+        if (-not $cmbSub.SelectedItem) { Write-Err2 'Pick a subscription.'; return }
+        if ($txtName.Text.Trim() -notmatch '^[a-zA-Z0-9]{1,60}$') { Write-Err2 'Tenant name must be 1-60 letters/digits.'; return }
+    } elseif (-not $cmbTenant.SelectedItem) {
+        Write-Err2 'Select a tenant or check "Create a NEW tenant".'; return
+    }
+
     $btnDeploy.Enabled=$false; $btnSignIn.Enabled=$false; Spin $true
-    try {
-        $target=$null
-        if ($chkCreate.Checked) { $target = New-B2CTenantFromGui }
-        elseif ($cmbTenant.SelectedItem) { $target = [pscustomobject]$script:TenantMap[$cmbTenant.SelectedItem] }
-        else { Write-Err2 'Select a tenant or check "Create a NEW tenant".' }
-        if ($target) { Deploy-Foundation $target $cmbPack.SelectedItem $chkBg.Checked $chkTa.Checked }
-    } catch { Write-Err2 "Failed: $($_.Exception.Message)" }
-    finally { Spin $false; $btnDeploy.Enabled=$true; $btnSignIn.Enabled=$true }
+
+    $homeTenantId = $null
+    try { $homeTenantId = (Get-AzContext).Tenant.Id } catch {}
+
+    $script:Work = [hashtable]::Synchronized(@{
+        Q   = New-Object System.Collections.Concurrent.ConcurrentQueue[object]
+        Done=$false; Ok=$false
+        Create=[bool]$chkCreate.Checked
+        Pack=[string]$cmbPack.SelectedItem; Bg=[bool]$chkBg.Checked; Ta=[bool]$chkTa.Checked
+        DeployerAppName=$DeployerAppName; BreakglassPrefix=$BreakglassPrefix; ScriptDir=$script:ScriptDir; DebugMode=[bool]$script:DebugMode
+        HomeTenantId=$homeTenantId
+    })
+    if ($chkCreate.Checked) {
+        $d=$txtDisplay.Text.Trim(); if(-not $d){ $d=$txtName.Text.Trim() }
+        $script:Work.SubId   = $script:SubMap[$cmbSub.SelectedItem]
+        $script:Work.SubTenantId = $script:SubTenantMap[$cmbSub.SelectedItem]
+        $script:Work.Name    = $txtName.Text.Trim()
+        $script:Work.Display = $d
+        $script:Work.Rg      = $txtRg.Text.Trim()
+        $script:Work.Region  = $txtRegion.Text.Trim()
+        $script:Work.Country = $txtCountry.Text.Trim()
+        $script:Work.DataLoc = [string]$cmbData.SelectedItem
+        $script:Work.Sku     = [string]$cmbSku.SelectedItem
+    } else {
+        $tt = $script:TenantMap[$cmbTenant.SelectedItem]
+        $script:Work.TargetName     = $tt.TenantName
+        $script:Work.TargetTenantId = $tt.TenantId
+        $script:Work.TargetDomain   = $tt.Domain
+    }
+    try { Start-DeployWork }
+    catch {
+        Spin $false; $btnDeploy.Enabled=$true; $btnSignIn.Enabled=$true
+        Write-Err2 "Could not start deployment: $($_.Exception.Message)"
+    }
 })
 #endregion
 

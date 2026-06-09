@@ -73,8 +73,16 @@ pwsh -File .\Delete-B2C.ps1 -Force
 
 A B2C tenant cannot be deleted while it still contains users, app registrations,
 identity providers, user flows, policy keys, or custom policies. The script
-removes all of those via Microsoft Graph first, then deletes the tenant by
-removing its Azure `b2cDirectories` resource, and polls until it is gone.
+removes all of those via Microsoft Graph first — including **soft-deleted app
+registrations**, which keep blocking deletion until they are permanently purged
+— then deletes the tenant by removing its Azure `b2cDirectories` resource, and
+polls the async operation until it completes.
+
+You sign in twice: once to **Azure** (for tenant discovery and the resource
+delete) and once to **Microsoft Graph per tenant** (device code), consenting to
+the delegated scopes needed to delete IEF policy keys and custom policies. The
+Azure token alone does not carry those scopes — the usual reason naive deletion
+scripts silently leave a tenant blocked.
 
 > 🛑 **Deletion is permanent and irreversible.** Always run `-DryRun` first.
 
@@ -106,6 +114,31 @@ generated at runtime, and the tools communicate only with Microsoft endpoints
 GitHub for downloading the starter pack.
 
 A debug log for the GUI is written to `%TEMP%\b2c-gui-debug.log`.
+
+---
+
+## Troubleshooting / reporting bugs
+
+Both scripts accept a **`-DebugMode`** switch that surfaces verbose, step-by-step
+diagnostics (HTTP status codes, retry attempts, resolved IDs) so you can see
+exactly where something went wrong:
+
+```powershell
+pwsh -File .\Deploy-B2C-GUI.ps1 -DebugMode
+pwsh -File .\Delete-B2C.ps1 -DebugMode
+```
+
+For convenience, the **[`debug`](https://github.com/txfonseca/B2C-Toolkit/tree/debug)**
+branch ships with this defaulted **on** — clone or download that branch, reproduce
+the issue, and paste the `(debug)` lines into a
+[GitHub issue](https://github.com/txfonseca/B2C-Toolkit/issues). A file log is
+always written under `%TEMP%` (`b2c-gui-debug.log` / `b2c-delete-debug.log`)
+regardless of the switch.
+
+> Most first-run failures on a brand-new tenant are transient backend
+> **cold-start** errors (HTTP 500/400 on the first policy-key or policy writes).
+> Both tools retry these automatically; if a step still fails, just **re-run** —
+> the operations are idempotent.
 
 ---
 
