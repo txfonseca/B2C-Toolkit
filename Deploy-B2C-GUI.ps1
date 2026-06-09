@@ -22,7 +22,7 @@ param(
     [bool]   $IncludeTestAppDefault     = $true,
     [string] $BreakglassPrefix          = 'breakglass',
     [string] $DeployerAppName           = 'B2C-Policy-Deployer',
-    [switch] $DebugMode
+    [switch] $DebugMode = $true
 )
 
 # Surface verbose diagnostics in the log pane. OFF here on the clean branch; the

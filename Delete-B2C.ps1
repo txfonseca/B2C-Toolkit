@@ -46,7 +46,7 @@ param(
     [string[]] $TenantDomain,
     [switch]   $DryRun,
     [switch]   $Force,
-    [switch]   $DebugMode
+    [switch]   $DebugMode = $true
 )
 
 $ErrorActionPreference = 'Stop'
