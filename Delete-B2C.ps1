@@ -249,6 +249,78 @@ function Purge-AppBlockers(){
 function Get-GraphCount([string]$Uri){
     try { return (Get-GraphAll $Uri).Count } catch { return -1 }  # -1 = couldn't read
 }
+
+# --- ARM helpers (for hosting b2cDirectories resource cleanup) ---
+function Get-RespHeader($r,$name){
+    try {
+        $h = $r.Headers
+        if ($null -eq $h) { return $null }
+        if ($h -is [System.Net.Http.Headers.HttpResponseHeaders]) {
+            $vals=$null; if ($h.TryGetValues($name,[ref]$vals)) { return ($vals|Select-Object -First 1) }; return $null
+        }
+        foreach ($kv in $h) { if ($kv.Key -eq $name) { $v=$kv.Value; if ($v -is [array]) { return ($v|Select-Object -First 1) } else { return $v } } }
+    } catch {}
+    return $null
+}
+function Invoke-AzAbs($u){
+    try { return Invoke-AzRestMethod -Method GET -Uri $u -ErrorAction Stop }
+    catch { try { return Invoke-AzRestMethod -Method GET -Path (([uri]$u).PathAndQuery) -ErrorAction Stop } catch { return $null } }
+}
+# Delete a b2cDirectories ARM resource and CONFIRM it is gone. The DELETE is async:
+# it returns 202 + an Azure-AsyncOperation header whose status is authoritative, so
+# we poll THAT (re-issuing DELETE blindly each round can reset the operation and is
+# why the resource previously appeared stuck at HTTP 200). Returns $true only when
+# the resource is verified removed (operation Succeeded or GET 404).
+function Remove-ArmB2CResource([string]$ResourceId,[string]$ApiVersion){
+    if (-not $ResourceId) { return $true }
+    $resPath = "$ResourceId`?api-version=$ApiVersion"
+
+    # Already gone?
+    try { $chk = Invoke-AzRestMethod -Method GET -Path $resPath -ErrorAction Stop; if ($chk.StatusCode -eq 404) { Write-Ok2 'Hosting Azure resource already gone.'; return $true } } catch {}
+
+    # Issue DELETE once and capture the async-operation URL.
+    $asyncUrl = $null
+    try {
+        $dr = Invoke-AzRestMethod -Method DELETE -Path $resPath -ErrorAction Stop
+        Write-Info2 "ARM delete submitted (HTTP $($dr.StatusCode))."
+        Dbg "ARM DELETE $ResourceId -> HTTP $($dr.StatusCode)"
+        if ($dr.StatusCode -eq 404) { return $true }
+        if ($dr.StatusCode -notin 200,202,204) { Write-Warn3 "ARM delete returned HTTP $($dr.StatusCode): $($dr.Content)" }
+        $asyncUrl = Get-RespHeader $dr 'Azure-AsyncOperation'; if (-not $asyncUrl) { $asyncUrl = Get-RespHeader $dr 'Location' }
+        if ($asyncUrl) { Dbg "Async operation URL: $asyncUrl" }
+    } catch {
+        Write-Warn3 "ARM delete request failed: $($_.Exception.Message)"
+    }
+
+    # Poll the async operation (authoritative) up to ~5 min.
+    if ($asyncUrl) {
+        for ($v=1; $v -le 30; $v++) {
+            Start-Sleep -Seconds 10
+            $os=$null; $op=$null
+            try { $op = Invoke-AzAbs $asyncUrl; if ($op -and $op.Content) { try { $os = ($op.Content | ConvertFrom-Json).status } catch {} } } catch { Dbg "Async poll error ($v): $($_.Exception.Message)" }
+            Write-Info2 "Waiting for Azure resource removal... (check $v/30; op=$os)"
+            if ($os -match 'Succeeded') { return $true }
+            if ($os -match 'Failed|Canceled') { Write-Warn3 "ARM removal reported $os. Detail: $($op.Content)"; break }
+        }
+    }
+
+    # Confirm with a resource GET until it 404s (covers RPs that don't return a
+    # usable async status). Re-issue DELETE once midway if it's still present.
+    for ($v=1; $v -le 18; $v++) {
+        Start-Sleep -Seconds 10
+        try {
+            $g = Invoke-AzRestMethod -Method GET -Path $resPath -ErrorAction Stop
+            if ($g.StatusCode -eq 404) { return $true }
+            $pstate=$null; try { $pstate=($g.Content|ConvertFrom-Json).properties.provisioningState } catch {}
+            Write-Info2 "Verifying Azure resource removal... (check $v/18; HTTP $($g.StatusCode); state=$pstate)"
+            if ($v -eq 9) { try { Invoke-AzRestMethod -Method DELETE -Path $resPath -ErrorAction Stop | Out-Null; Dbg 'Re-issued ARM delete at check 9.' } catch { Dbg "Re-issue DELETE error: $($_.Exception.Message)" } }
+        } catch {
+            if ($_.Exception.Message -match '404|NotFound|ResourceNotFound') { return $true }
+            Dbg "Resource GET error ($v): $($_.Exception.Message)"
+        }
+    }
+    return $false
+}
 #endregion
 
 #region ---------- Sign in ----------
@@ -273,10 +345,11 @@ Write-Ok2 "Signed in as $acct"
 
 #region ---------- Discover B2C tenants + ARM resources ----------
 Write-Step 'Discovering B2C tenants'
-$b2cTenants = @( Get-AzTenant -WarningAction SilentlyContinue | Where-Object { $_.TenantType -eq 'AAD B2C' } )
-if ($b2cTenants.Count -eq 0) { Write-Warn3 'No Azure AD B2C tenants are visible to this account.'; return }
 
-# Map B2C tenantId -> hosting ARM resource (loop subscriptions, read properties.tenantId).
+# Map B2C tenantId -> hosting ARM resource FIRST (loop subscriptions, read
+# properties.tenantId). We need this before the Entra list so we can also surface
+# ORPHANED resources — a b2cDirectories resource whose directory was already
+# deleted (it lingers in the subscription and Get-AzTenant can no longer see it).
 $resMap = @{}
 foreach ($sub in (Get-AzSubscription -WarningAction SilentlyContinue)) {
     try {
@@ -284,25 +357,51 @@ foreach ($sub in (Get-AzSubscription -WarningAction SilentlyContinue)) {
         if ($r.StatusCode -eq 200) {
             foreach ($v in (($r.Content | ConvertFrom-Json).value)) {
                 $tid = $v.properties.tenantId
-                if ($tid) { $resMap[$tid] = @{ ResourceId=$v.id; Name=$v.name; SubName=$sub.Name } }
+                # Key by tenantId when present; fall back to the resource name so
+                # an orphan with no readable tenantId is still tracked.
+                $key = if ($tid) { $tid } else { $v.name }
+                if ($key) { $resMap[$key] = @{ ResourceId=$v.id; Name=$v.name; SubName=$sub.Name; TenantId=$tid } }
             }
         }
     } catch {}
 }
 
-# Build the selectable list (only tenants we can both reach and ARM-delete).
+$b2cTenants = @( Get-AzTenant -WarningAction SilentlyContinue | Where-Object { $_.TenantType -eq 'AAD B2C' } )
+if ($b2cTenants.Count -eq 0 -and $resMap.Count -eq 0) {
+    Write-Warn3 'No Azure AD B2C tenants or b2cDirectories resources are visible to this account.'; return
+}
+
+# Build the selectable list. A row is either a live B2C directory (from
+# Get-AzTenant), or an ORPHANED ARM resource (directory already gone, ARM-only).
 $rows = New-Object System.Collections.Generic.List[object]
+$seenTids = @{}
 foreach ($t in $b2cTenants) {
     $reachable = $true
     try { $null = Get-AzAccessToken -TenantId $t.Id -WarningAction SilentlyContinue } catch { $reachable = $false }
     $res = $resMap[$t.Id]
+    $seenTids[$t.Id] = $true
     $rows.Add([pscustomobject]@{
-        Name       = $t.Name
-        Domain     = ($t.Domains | Select-Object -First 1)
-        TenantId   = $t.Id
-        Reachable  = $reachable
-        ResourceId = $(if ($res) { $res.ResourceId } else { $null })
+        Name         = $t.Name
+        Domain       = ($t.Domains | Select-Object -First 1)
+        TenantId     = $t.Id
+        Reachable    = $reachable
+        HasDirectory = $true
+        ResourceId   = $(if ($res) { $res.ResourceId } else { $null })
         Subscription = $(if ($res) { $res.SubName } else { $null })
+    })
+}
+# Add orphaned ARM resources (resource exists, but no matching live directory).
+foreach ($k in $resMap.Keys) {
+    $res = $resMap[$k]
+    if ($res.TenantId -and $seenTids.ContainsKey($res.TenantId)) { continue }
+    $rows.Add([pscustomobject]@{
+        Name         = $res.Name
+        Domain       = $res.Name      # b2cDirectories resource name is '<name>.onmicrosoft.com'
+        TenantId     = $res.TenantId  # may be $null for a fully orphaned resource
+        Reachable    = $false
+        HasDirectory = $false
+        ResourceId   = $res.ResourceId
+        Subscription = $res.SubName
     })
 }
 
@@ -311,11 +410,15 @@ Write-Host ("  {0,-3} {1,-34} {2,-40} {3}" -f '#','Domain','Tenant Id','Status')
 $i = 0
 foreach ($r in $rows) {
     $i++
-    $status = if (-not $r.Reachable) { 'NO ACCESS' }
+    $status = if (-not $r.HasDirectory) { "orphaned Azure resource — ARM-delete only (sub: $($r.Subscription))" }
+              elseif (-not $r.Reachable) { 'NO ACCESS' }
               elseif (-not $r.ResourceId) { 'no Azure resource — cannot ARM-delete' }
               else { "deletable (sub: $($r.Subscription))" }
-    $color = if (-not $r.Reachable -or -not $r.ResourceId) { 'DarkGray' } else { 'White' }
-    Write-Host ("  {0,-3} {1,-34} {2,-40} {3}" -f $i, $r.Domain, $r.TenantId, $status) -ForegroundColor $color
+    $color = if (-not $r.HasDirectory) { 'Yellow' }
+             elseif (-not $r.Reachable -or -not $r.ResourceId) { 'DarkGray' }
+             else { 'White' }
+    $tidShow = if ($r.TenantId) { $r.TenantId } else { '(directory already deleted)' }
+    Write-Host ("  {0,-3} {1,-34} {2,-40} {3}" -f $i, $r.Domain, $tidShow, $status) -ForegroundColor $color
 }
 #endregion
 
@@ -338,18 +441,22 @@ if ($TenantDomain) {
 $selected = @($selected | Where-Object { $_ })
 if ($selected.Count -eq 0) { Write-Err3 'Nothing valid selected.'; return }
 
-# Keep only tenants we can actually delete.
-$deletable   = @($selected | Where-Object { $_.Reachable -and $_.ResourceId })
-$undeletable = @($selected | Where-Object { -not ($_.Reachable -and $_.ResourceId) })
+# Keep only rows we can actually delete: a reachable live directory with its ARM
+# resource, OR an orphaned ARM resource (no directory left, ARM-delete only).
+$deletable   = @($selected | Where-Object { $_.ResourceId -and ($_.Reachable -or -not $_.HasDirectory) })
+$undeletable = @($selected | Where-Object { -not ($_.ResourceId -and ($_.Reachable -or -not $_.HasDirectory)) })
 foreach ($u in $undeletable) {
-    $why = if (-not $u.Reachable) { 'no access (not an admin / cannot get a token)' } else { 'no hosting Azure resource found' }
+    $why = if (-not $u.ResourceId) { 'no hosting Azure resource found' } else { 'no access (not an admin / cannot get a token)' }
     Write-Warn3 "Skipping $($u.Domain): $why."
 }
 if ($deletable.Count -eq 0) { Write-Err3 'None of the selected tenants can be deleted.'; return }
 
 Write-Host ""
-Write-Host "The following tenant(s) will be PERMANENTLY DELETED:" -ForegroundColor Red
-foreach ($d in $deletable) { Write-Host "    - $($d.Domain)  ($($d.TenantId))" -ForegroundColor Red }
+Write-Host "The following will be PERMANENTLY DELETED:" -ForegroundColor Red
+foreach ($d in $deletable) {
+    $extra = if (-not $d.HasDirectory) { '  [orphaned Azure resource]' } else { "  ($($d.TenantId))" }
+    Write-Host "    - $($d.Domain)$extra" -ForegroundColor Red
+}
 
 if (-not $DryRun -and -not $Force) {
     Write-Host ""
@@ -365,6 +472,11 @@ foreach ($t in $deletable) {
   try {
 
     if ($DryRun) {
+        if (-not $t.HasDirectory) {
+            Write-Info2 'Orphaned Azure resource — would delete the hosting b2cDirectories resource only (directory already gone).'
+            $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DRY RUN' })
+            continue
+        }
         if (Connect-GraphForTenant $t.TenantId) {
             $u  = Get-GraphCount "$GraphBase/v1.0/users?`$select=id"
             $a  = Get-GraphCount "$GraphBase/v1.0/applications?`$select=id"
@@ -377,6 +489,22 @@ foreach ($t in $deletable) {
             try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
         } else { Write-Warn3 'Could not connect to Graph to inspect.' }
         $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DRY RUN' })
+        continue
+    }
+
+    # --- Orphaned ARM resource: no directory left, so skip the Graph purge and the
+    #     IAM directory delete and go straight to removing the Azure resource. ---
+    if (-not $t.HasDirectory) {
+        Write-Step 'Removing orphaned Azure resource'
+        Write-Info2 'Directory already deleted; cleaning up the hosting b2cDirectories resource only.'
+        if (Remove-ArmB2CResource $t.ResourceId $ApiVersion) {
+            Write-Ok2 'Hosting Azure resource removed (verified gone).'
+            $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='RESOURCE DELETED' })
+        } else {
+            Write-Warn3 'Orphaned Azure resource is still present. Azure may finish removing it shortly; if it lingers, delete it in the portal:'
+            Write-Warn3 "  $($t.ResourceId)"
+            $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='RESOURCE PENDING' })
+        }
         continue
     }
 
@@ -546,62 +674,24 @@ foreach ($t in $deletable) {
         # The IAM API deletes the DIRECTORY, but the hosting ARM resource
         # (Microsoft.AzureActiveDirectory/b2cDirectories/...) lives in your Azure
         # subscription/RG and is NOT removed by that call — it lingers as a stale
-        # resource you'd have to delete by hand. Remove it explicitly now (the
-        # symmetric inverse of the deploy-time PUT). Doing this AFTER the directory
-        # is gone avoids the "must be empty" precheck that made raw ARM-delete
-        # unreliable in the first place.
+        # resource you'd have to delete by hand. Remove it explicitly now and verify
+        # it is actually gone (the helper polls the async operation + GET to 404).
         if ($t.ResourceId) {
             Write-Info2 'Removing the hosting Azure resource (b2cDirectories)...'
-            $resPath = "$($t.ResourceId)?api-version=$ApiVersion"
-
-            # Confirm the resource actually exists before we start (it may already
-            # be gone if a previous run cleaned it up).
-            $armGone = $false
-            try {
-                $chk = Invoke-AzRestMethod -Method GET -Path $resPath -ErrorAction Stop
-                if ($chk.StatusCode -eq 404) { $armGone = $true; Write-Ok2 'Hosting Azure resource already gone.' }
-            } catch {}
-
-            # Issue DELETE, then VERIFY by polling GET until it 404s. A 202/200 from
-            # DELETE only means "accepted" — the resource removal is asynchronous and
-            # can take a minute or two, so we must confirm it's truly gone rather than
-            # trusting the status code (which previously left it lingering).
-            for ($ra=1; $ra -le 4 -and -not $armGone; $ra++) {
-                try {
-                    $dr = Invoke-AzRestMethod -Method DELETE -Path $resPath -ErrorAction Stop
-                    Dbg "ARM delete attempt $ra HTTP $($dr.StatusCode)"
-                    if ($dr.StatusCode -eq 404) { $armGone = $true; break }
-                    if ($dr.StatusCode -notin 200,202,204) { Write-Warn3 "ARM delete returned HTTP $($dr.StatusCode): $($dr.Content)" }
-                } catch {
-                    Write-Warn3 "ARM delete attempt $ra/4 failed: $($_.Exception.Message)"
-                }
-
-                # Poll GET until the resource is actually gone (up to ~90s per round).
-                for ($v=1; $v -le 9 -and -not $armGone; $v++) {
-                    Start-Sleep -Seconds 10
-                    try {
-                        $g = Invoke-AzRestMethod -Method GET -Path $resPath -ErrorAction Stop
-                        if ($g.StatusCode -eq 404) { $armGone = $true; break }
-                        $pstate = $null; try { $pstate = ($g.Content | ConvertFrom-Json).properties.provisioningState } catch {}
-                        Write-Info2 "Waiting for Azure resource removal... (round $ra, check $v/9; HTTP $($g.StatusCode); state=$pstate)"
-                    } catch {
-                        # A throwing GET (e.g. 404 surfaced as an error) means it's gone.
-                        if ($_.Exception.Message -match '404|NotFound|ResourceNotFound') { $armGone = $true; break }
-                        Dbg "Resource GET error (round $ra, check $v): $($_.Exception.Message)"
-                    }
-                }
-            }
-
-            if ($armGone) {
+            if (Remove-ArmB2CResource $t.ResourceId $ApiVersion) {
                 Write-Ok2 'Hosting Azure resource removed (verified gone).'
+                $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DELETED' })
             } else {
-                Write-Warn3 'Hosting Azure resource is still present after delete+verify. It may finish removing shortly; if it lingers, delete it in the portal:'
+                Write-Warn3 'Directory deleted, but the hosting Azure resource is still present.'
+                Write-Warn3 'Azure sometimes removes it a few minutes after the directory goes; re-run this'
+                Write-Warn3 'script (it will appear as an "orphaned Azure resource"), or delete it in the portal:'
                 Write-Warn3 "  $($t.ResourceId)"
+                $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DIRECTORY DELETED (resource pending)' })
             }
         } else {
             Write-Info2 'No hosting Azure resource was mapped for this tenant (nothing to clean up).'
+            $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DELETED' })
         }
-        $results.Add([pscustomobject]@{ Domain=$t.Domain; Result='DELETED' })
     } else {
         Write-Err3 "Could not delete $($t.Domain) via the IAM API. Last error: $lastErr"
         Write-Warn3 'All resource blockers were purged. If this persists, finish in the portal:'
@@ -622,7 +712,14 @@ foreach ($t in $deletable) {
 #region ---------- Summary ----------
 Write-Step 'Summary'
 foreach ($r in $results) {
-    $c = switch -Wildcard ($r.Result) { 'DELETED' {'Green'} 'DRY RUN' {'Cyan'} 'DELETING*' {'Yellow'} default {'Red'} }
+    $c = switch -Wildcard ($r.Result) {
+        'DELETED'            {'Green'}
+        'RESOURCE DELETED'   {'Green'}
+        'DRY RUN'            {'Cyan'}
+        '*pending*'          {'Yellow'}
+        'RESOURCE PENDING'   {'Yellow'}
+        default              {'Red'}
+    }
     Write-Host ("  {0,-34} {1}" -f $r.Domain, $r.Result) -ForegroundColor $c
 }
 Write-Host ""
