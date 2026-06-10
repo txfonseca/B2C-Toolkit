@@ -2,8 +2,21 @@
 *.log
 b2c-gui-debug.log
 
+# Local-only archive of superseded scripts (old GUI, standalone theme engine,
+# one-off branding/theme scripts). Kept on disk for reference / embed regen;
+# never published to GitHub.
+archive/
+
 # Local working copies of downloaded starter packs
 b2c-starterpack-*/
+
+# Set-B2C-Monokai runtime artifacts (generated assets + policy backups)
+monokai-backups/
+b2c-monokai-assets/
+
+# Update-B2C-Theme working folder (editable CSS/HTML scratch; canonical CSS lives
+# in Set-B2C-Monokai.ps1). HTML here has an absolute storage URL baked in.
+b2c-theme/
 
 # OS / editor cruft
 Thumbs.db
